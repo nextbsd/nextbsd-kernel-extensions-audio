@@ -621,7 +621,7 @@ sof_ipc_reply(struct sof_softc *sc, uint32_t ida)
 		}
 	}
 	sc->ipc_fw_error = r.error;
-	sof_ipc_log_reply(sc, cmd, &r);
+	sof_ipc_log_reply(sc, cmd, &r, sc->ipc_reply, sc->ipc_reply_len);
 	sc->ipc_tx_done = true;
 	wakeup(&sc->ipc_tx_done);
 }
@@ -682,6 +682,7 @@ sof_ipc_tx(struct sof_softc *sc, const void *msg, size_t len, void *reply,
 	/* cnl_ipc_send_msg(): the message in the mailbox, then BUSY. */
 	sof_mbox_write(sc, sc->host_box, msg, len);
 	t0 = sbinuptime();
+	sc->ipc_tx_t0 = t0;
 	dsp_write4(sc, SOF_CNL_REG_HIPCIDR, SOF_CNL_HIPCIDR_BUSY);
 
 	end = t0 + (sbintime_t)sc->ipc_timeout_ms * SBT_1MS;

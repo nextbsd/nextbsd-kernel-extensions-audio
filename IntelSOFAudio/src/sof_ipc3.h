@@ -337,4 +337,75 @@ struct sof_config_elem {
 #define	SOF_IPC_PANIC_MAGIC_MASK	0x0ffff000u
 #define	SOF_IPC_PANIC_CODE_MASK		0x00000fffu
 
+
+/* The panic record after the oops (trace.h). */
+#define	SOF_TRACE_FILENAME_SIZE		32
+
+struct sof_ipc_panic_info {
+	struct sof_ipc_hdr hdr;
+	uint32_t	code;		/* SOF_IPC_PANIC_* */
+	uint8_t		filename[SOF_TRACE_FILENAME_SIZE];
+	uint32_t	linenum;
+} __packed;
+
+/* The DSP oops in the exception window (header.h, xtensa.h). */
+struct sof_ipc_dsp_oops_arch_hdr {
+	uint32_t	arch;
+	uint32_t	totalsize;	/* of the oops, up to the panic info */
+} __packed;
+
+struct sof_ipc_dsp_oops_plat_hdr {
+	uint32_t	configidhi;
+	uint32_t	configidlo;
+	uint32_t	numaregs;
+	uint32_t	stackoffset;
+	uint32_t	stackptr;
+} __packed;
+
+struct sof_ipc_dsp_oops_xtensa {
+	struct sof_ipc_dsp_oops_arch_hdr arch_hdr;
+	struct sof_ipc_dsp_oops_plat_hdr plat_hdr;
+	uint32_t	exccause;
+	uint32_t	excvaddr;
+	uint32_t	ps;
+	uint32_t	epc1;
+	uint32_t	epc2;
+	uint32_t	epc3;
+	uint32_t	epc4;
+	uint32_t	epc5;
+	uint32_t	epc6;
+	uint32_t	epc7;
+	uint32_t	eps2;
+	uint32_t	eps3;
+	uint32_t	eps4;
+	uint32_t	eps5;
+	uint32_t	eps6;
+	uint32_t	eps7;
+	uint32_t	depc;
+	uint32_t	intenable;
+	uint32_t	interrupt;
+	uint32_t	sar;
+	uint32_t	debugcause;
+	uint32_t	windowbase;
+	uint32_t	windowstart;
+	uint32_t	excsave1;
+	/* uint32_t ar[numaregs] follow */
+} __packed;
+
+/* DMA trace (trace.h). */
+struct sof_ipc_dma_trace_params_ext {
+	struct sof_ipc_cmd_hdr hdr;
+	struct sof_ipc_host_buffer buffer;
+	uint32_t	stream_tag;
+	uint64_t	timestamp_ns;	/* monotonic, for the log timestamps */
+	uint32_t	reserved[8];
+} __packed;
+
+struct sof_ipc_dma_trace_posn {
+	struct sof_ipc_reply rhdr;
+	uint32_t	host_offset;	/* where the DSP will write next */
+	uint32_t	overflow;	/* bytes the DSP dropped */
+	uint32_t	messages;
+} __packed;
+
 #endif /* _SOF_IPC3_H_ */

@@ -434,6 +434,8 @@ sof_boot(struct sof_softc *sc)
 	sc->fw_error = error;
 	wakeup(&sc->fw_state);
 	SOF_UNLOCK(sc);
+	if (error == 0 && sc->fw_state == SOF_FW_READY)
+		sof_trace_start(sc);
 }
 
 /*
@@ -448,6 +450,7 @@ sof_boot_task(void *arg, int pending __unused)
 	SOF_LOCK(sc);
 	if (sc->boot_reset) {
 		sc->boot_reset = false;
+		sof_trace_stop(sc);
 		sof_dsp_ipc_int_enable(sc, false);
 		(void)sof_dsp_core_reset_power_down(sc,
 		    sc->chip->host_cores_mask);
@@ -490,6 +493,7 @@ sof_sysctl_boot(SYSCTL_HANDLER_ARGS)
 		SOF_UNLOCK(sc);
 		return (EBUSY);
 	}
+	sof_trace_stop(sc);
 	sof_dsp_ipc_int_enable(sc, false);
 	error = sof_dsp_core_reset_power_down(sc, sc->chip->host_cores_mask);
 	if (error != 0) {
@@ -682,6 +686,75 @@ sof_sysctl_ipc_force_timeout(SYSCTL_HANDLER_ARGS)
 	return (error == ETIMEDOUT ? 0 : (error == 0 ? EAGAIN : error));
 }
 
+/*
+ * Write "cmd [word ...]" (numbers in C notation): send that message, the
+ * size computed, and keep the reply's words in ipc_test_result. A
+ * debugging aid for T6 and later.
+ */
+static int
+sof_sysctl_ipc_send(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	uint32_t msg[SOF_IPC_MSG_MAX_SIZE / 4], reply[16];
+	char buf[256], *p, *end;
+	size_t n, rlen, i, off;
+	int error, fwerr;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	memset(msg, 0, sizeof(msg));
+	n = 1;	/* msg[0] is the size */
+	for (p = buf; *p != '\0' && n < nitems(msg); n++) {
+		while (*p == ' ' || *p == '\t' || *p == '\n')
+			p++;
+		if (*p == '\0')
+			break;
+		msg[n] = (uint32_t)strtoul(p, &end, 0);
+		if (end == p)
+			return (EINVAL);
+		p = end;
+	}
+	if (n < 2)
+		return (EINVAL);
+	msg[0] = (uint32_t)(n * 4);
+	rlen = sizeof(reply);
+	memset(reply, 0, sizeof(reply));
+	error = sof_ipc_tx(sc, msg, n * 4, reply, &rlen, &fwerr);
+	SOF_LOCK(sc);
+	off = snprintf(sc->ipc_test_result, sizeof(sc->ipc_test_result),
+	    "0x%08x: error %d (firmware %d), reply", msg[1], error, fwerr);
+	for (i = 0; i < rlen / 4 && off < sizeof(sc->ipc_test_result); i++)
+		off += snprintf(sc->ipc_test_result + off,
+		    sizeof(sc->ipc_test_result) - off, " %08x", reply[i]);
+	SOF_UNLOCK(sc);
+	return (error == EIO ? 0 : error);
+}
+
+/* Write 1: decode whatever the exception window holds. */
+static int
+sof_sysctl_oops(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching ||
+	    (dsp_read4(sc, SOF_DSP_REG_ADSPCS) & SOF_DSP_ADSPCS_CPA(1)) == 0)
+		error = ENXIO;
+	else
+		sof_dsp_dump_oops(sc, sc->region_off[SOF_IPC_REGION_EXCEPTION]);
+	SOF_UNLOCK(sc);
+	return (error);
+}
+
 static int
 sof_sysctl_regs(SYSCTL_HANDLER_ARGS)
 {
@@ -793,6 +866,25 @@ sof_sysctl_init(struct sof_softc *sc)
 	    &sc->cnt_panic, 0, "DSP panics");
 	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "recoveries", CTLFLAG_RD,
 	    &sc->cnt_recover, 0, "Firmware reboots after a timeout or panic");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "ipc_send",
+	    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_ipc_send, "A",
+	    "Write \"cmd [word ...]\" to send one message; see ipc_test_result");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "oops",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_oops, "I",
+	    "Write 1 to print the FW status and the exception window decoded");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "dtrace", CTLFLAG_RW,
+	    &sc->dtrace_enable, 0,
+	    "DMA trace at the next boot (hw.sof.dtrace)");
+	SYSCTL_ADD_BOOL(ctx, kids, OID_AUTO, "dtrace_running", CTLFLAG_RD,
+	    &sc->dtrace_running, 0, "DMA trace running");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_positions", CTLFLAG_RD,
+	    &sc->cnt_trace, 0, "DMA trace position updates");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_bytes", CTLFLAG_RD,
+	    &sc->dtrace_written, 0, "DMA trace bytes written by the DSP");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_lost", CTLFLAG_RD,
+	    &sc->dtrace_lost, 0, "DMA trace bytes overwritten before read");
 	SYSCTL_ADD_STRING(ctx, kids, OID_AUTO, "fw_name", CTLFLAG_RD,
 	    sc->fw_name, 0, "Firmware image (hw.sof.fw_name)");
 	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "regs",
@@ -965,6 +1057,7 @@ sof_attach(device_t dev)
 		goto fail;
 
 	sof_sysctl_init(sc);
+	(void)sof_trace_attach(sc);
 
 	boot = 1;
 	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
@@ -1005,9 +1098,11 @@ sof_detach(device_t dev)
 	SOF_UNLOCK(sc);
 	/* Waits for running handlers; they see `detaching' and return. */
 	sysctl_ctx_free(&sc->sysctl_ctx);
+	sof_trace_detach(sc);
 	taskqueue_drain(taskqueue_thread, &sc->boot_task);
 
 	SOF_LOCK(sc);
+	sof_trace_stop(sc);
 	sof_dsp_ipc_int_enable(sc, false);
 	dsp_write4(sc, SOF_DSP_REG_ADSPIC2, dsp_read4(sc, SOF_DSP_REG_ADSPIC2) &
 	    ~SOF_DSP_ADSPIC2_SNDW);
@@ -1019,6 +1114,8 @@ sof_detach(device_t dev)
 	sof_hda_stop_chip(sc);
 	SOF_UNLOCK(sc);
 
+	/* The DSP is down: nothing writes into the trace buffer any more. */
+	sof_trace_free(sc);
 	sof_release(sc);
 	mtx_destroy(&sc->intr_mtx);
 	mtx_destroy(&sc->mtx);
