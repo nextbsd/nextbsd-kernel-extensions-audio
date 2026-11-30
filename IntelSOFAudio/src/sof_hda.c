@@ -427,9 +427,11 @@ sof_dsp_ipc_int_enable(struct sof_softc *sc, bool enable)
 }
 
 /*
- * The IPC half of the interrupt thread (cnl_ipc_irq_thread()). There is no
- * IPC protocol yet (T5), so a reply is only recorded and a DSP-initiated
- * message only logged; both are acknowledged so the DSP can go on.
+ * The IPC half of the interrupt thread (cnl_ipc_irq_thread()). A reply is
+ * handed to the IPC3 layer (sof_ipc.c) once the firmware runs; before that
+ * the only reply is the ROM's to ROM_CONTROL, which is only counted. A
+ * message from the DSP goes to sof_ipc_rx(). Both are acknowledged so the
+ * DSP can go on.
  */
 void
 sof_dsp_ipc_irq(struct sof_softc *sc)
@@ -448,10 +450,8 @@ sof_dsp_ipc_irq(struct sof_softc *sc)
 		sc->last_ida = ida;
 		sc->last_idr = idr;
 		sc->cnt_ipc_ack++;
-		if (sc->debug > 0)
-			device_printf(sc->dev, "ipc: reply 0x%08x to 0x%08x\n",
-			    ida & SOF_CNL_HIPCIDA_MSG_MASK,
-			    idr & SOF_CNL_HIPCIDR_MSG_MASK);
+		if (sc->fw_state == SOF_FW_READY)
+			sof_ipc_reply(sc, ida);
 		dsp_write4(sc, SOF_CNL_REG_HIPCIDA, ida | SOF_CNL_HIPCIDA_DONE);
 		sof_dsp_update4(sc, SOF_CNL_REG_HIPCCTL, SOF_CNL_HIPCCTL_DONE,
 		    SOF_CNL_HIPCCTL_DONE);
@@ -460,14 +460,11 @@ sof_dsp_ipc_irq(struct sof_softc *sc)
 	}
 
 	if (tdr & SOF_CNL_HIPCTDR_BUSY) {
-		/* A message from the DSP: clear BUSY, then set DONE. */
+		/* A message from the DSP: handle it, clear BUSY, set DONE. */
 		sc->last_tdr = tdr;
 		sc->last_tdd = tdd;
-		sc->cnt_ipc_rx++;
-		if (sc->debug > 0)
-			device_printf(sc->dev, "ipc: message 0x%08x ext "
-			    "0x%08x\n", tdr & SOF_CNL_HIPCTDR_MSG_MASK,
-			    tdd & SOF_CNL_HIPCTDD_MSG_MASK);
+		sof_ipc_rx(sc, tdr & SOF_CNL_HIPCTDR_MSG_MASK,
+		    tdd & SOF_CNL_HIPCTDD_MSG_MASK);
 		dsp_write4(sc, SOF_CNL_REG_HIPCTDR, tdr | SOF_CNL_HIPCTDR_BUSY);
 		sof_dsp_update4(sc, SOF_CNL_REG_HIPCTDA, SOF_CNL_HIPCTDA_DONE,
 		    SOF_CNL_HIPCTDA_DONE);

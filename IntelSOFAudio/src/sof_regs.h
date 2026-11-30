@@ -126,6 +126,9 @@
 #define	SOF_DSP_SRAM_ROM_STATUS		(SOF_DSP_MBOX_OFFSET + 0x0)
 #define	SOF_DSP_SRAM_ROM_ERROR		(SOF_DSP_MBOX_OFFSET + 0x4)
 #define	SOF_DSP_MBOX_UPLINK_OFFSET	0x81000
+/* Once the firmware runs, the same registers hold its status. */
+#define	SOF_DSP_SRAM_FW_STATUS		(SOF_DSP_MBOX_OFFSET + 0x4)
+#define	SOF_DSP_SRAM_FW_TRACEP		(SOF_DSP_MBOX_OFFSET + 0x8)
 
 /* ROM IPC: the first message the host sends to the ROM. */
 #define	SOF_DSP_ROM_IPC_CONTROL		0x01000000u
@@ -144,11 +147,15 @@
 #define	SOF_FSR_STATE_INIT_DONE		0x1
 #define	SOF_FSR_STATE_FW_ENTERED	0x5
 
+/* ROM init attempts before giving up. */
+#define	SOF_FW_BOOT_ATTEMPTS		3
+
 /* Timeouts and poll interval, from Linux. */
 #define	SOF_DSP_REG_POLL_INTERVAL_US	500
 #define	SOF_DSP_RESET_TIMEOUT_US	50000
 #define	SOF_DSP_PD_TIMEOUT_US		50000
 #define	SOF_DSP_INIT_TIMEOUT_US		500000
+#define	SOF_IPC_TIMEOUT_MS		500
 #define	SOF_HDA_CTRL_RESET_TIMEOUT_US	100000
 
 /* Tiger Lake / Alder Lake (cAVS 2.5): four cores, the host manages core 0. */

@@ -35,19 +35,28 @@
  * probes at low priority, so hdac keeps any controller it wants.
  *
  * Phase 1 scope: the controller is initialised and the DSP's processing
- * pipe enabled at attach; core 0 is powered up and down once as a check
- * and then left off. Firmware boot is T4.
+ * pipe enabled at attach; core 0 is powered up and down once as a check.
+ * Then a task boots the base firmware (T4) unless hw.sof.boot_fw=0; the
+ * image is hw.sof.fw_name, by default intel/sof/sof-adl.ri, which
+ * firmware(9) finds in the kext's Contents/Resources/firmware. The IPC3
+ * layer (T5, sof_ipc.c) parses fw_ready; an IPC timeout or a DSP panic
+ * queues the same task to reset the DSP and boot again.
  */
+
+#define	SOF_FW_DEFAULT		"intel/sof/sof-adl.ri"
+#define	SOF_FW_READY_WAIT_MS	1000
 
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/time.h>
 
 #include <machine/bus.h>
@@ -366,6 +375,386 @@ sof_sysctl_rom_init(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+static const char *
+sof_fw_state_name(enum sof_fw_state st)
+{
+	switch (st) {
+	case SOF_FW_NONE:	return ("not booted");
+	case SOF_FW_BOOTING:	return ("booting");
+	case SOF_FW_ENTERED:	return ("FW_ENTERED, no fw_ready");
+	case SOF_FW_READY:	return ("fw_ready");
+	case SOF_FW_FAILED:	return ("failed");
+	}
+	return ("?");
+}
+
+/*
+ * Boot the firmware and wait briefly for fw_ready. The caller has set
+ * fw_state to SOF_FW_BOOTING, which makes detach refuse (EBUSY) until this
+ * returns: firmware(9) may wait for the kld lock, which kldunload holds.
+ */
+static void
+sof_boot(struct sof_softc *sc)
+{
+	sbintime_t t0, end;
+	int error, ms;
+
+	error = sof_boot_firmware(sc);
+	SOF_LOCK(sc);
+	if (error == 0) {
+		t0 = sbinuptime();
+		end = t0 + SOF_FW_READY_WAIT_MS * SBT_1MS;
+		while (sc->fw_state == SOF_FW_BOOTING &&
+		    sbinuptime() < end && !sc->detaching)
+			msleep_sbt(&sc->fw_state, &sc->mtx, 0, "sofready",
+			    10 * SBT_1MS, 0, 0);
+		ms = (int)((sbinuptime() - t0) / SBT_1MS);
+		switch (sc->fw_state) {
+		case SOF_FW_READY:
+			device_printf(sc->dev, "firmware running, fw_ready "
+			    "after %d ms\n", ms);
+			break;
+		case SOF_FW_FAILED:
+			/* fw_ready was malformed or the ABI is wrong. */
+			error = sc->fw_error;
+			device_printf(sc->dev, "firmware refused (error %d), "
+			    "DSP powered down\n", error);
+			sof_dsp_ipc_int_enable(sc, false);
+			sof_dsp_core_reset_power_down(sc,
+			    sc->chip->host_cores_mask);
+			break;
+		default:
+			sc->fw_state = SOF_FW_ENTERED;
+			device_printf(sc->dev, "no fw_ready within %d ms\n",
+			    SOF_FW_READY_WAIT_MS);
+			break;
+		}
+	} else
+		sc->fw_state = SOF_FW_FAILED;
+	sc->fw_error = error;
+	wakeup(&sc->fw_state);
+	SOF_UNLOCK(sc);
+	if (error == 0 && sc->fw_state == SOF_FW_READY)
+		sof_trace_start(sc);
+}
+
+/*
+ * The boot task: the first boot after attach, and the recovery after an
+ * IPC timeout or a DSP panic (boot_reset), which resets the DSP first.
+ */
+static void
+sof_boot_task(void *arg, int pending __unused)
+{
+	struct sof_softc *sc = arg;
+
+	SOF_LOCK(sc);
+	if (sc->boot_reset) {
+		sc->boot_reset = false;
+		sof_trace_stop(sc);
+		sof_dsp_ipc_int_enable(sc, false);
+		(void)sof_dsp_core_reset_power_down(sc,
+		    sc->chip->host_cores_mask);
+	}
+	SOF_UNLOCK(sc);
+	sof_boot(sc);
+}
+
+static int
+sof_sysctl_fw_state(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	char buf[96];
+
+	SOF_LOCK(sc);
+	if (sc->fw_state == SOF_FW_FAILED)
+		snprintf(buf, sizeof(buf), "failed (error %d)", sc->fw_error);
+	else
+		strlcpy(buf, sof_fw_state_name(sc->fw_state), sizeof(buf));
+	SOF_UNLOCK(sc);
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
+/* Writing 1 powers core 0 down and boots the firmware again. */
+static int
+sof_sysctl_boot(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching || sc->fw_state == SOF_FW_BOOTING ||
+	    sc->ipc_tx_busy) {
+		SOF_UNLOCK(sc);
+		return (EBUSY);
+	}
+	sof_trace_stop(sc);
+	sof_dsp_ipc_int_enable(sc, false);
+	error = sof_dsp_core_reset_power_down(sc, sc->chip->host_cores_mask);
+	if (error != 0) {
+		SOF_UNLOCK(sc);
+		return (error);
+	}
+	sc->fw_state = SOF_FW_BOOTING;
+	SOF_UNLOCK(sc);
+	sof_boot(sc);
+	return (sc->fw_error);
+}
+
+/* The firmware's version line, from fw_ready. */
+static int
+sof_sysctl_fw_version(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	char buf[96];
+
+	SOF_LOCK(sc);
+	if (sc->fw_ready.hdr.size != 0)
+		sof_fw_version_string(&sc->fw_ready.version, buf, sizeof(buf));
+	else
+		strlcpy(buf, "none", sizeof(buf));
+	SOF_UNLOCK(sc);
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
+/* fw_ready in full: version, build, flags, mailboxes and windows. */
+static int
+sof_sysctl_fw_info(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	const struct sof_ipc_fw_ready *r = &sc->fw_ready;
+	const struct sof_ipc_window_elem *e;
+	static const char *const rname[SOF_IPC_REGION_COUNT] = {
+		"downbox", "upbox", "trace", "debug", "stream", "regs",
+		"exception",
+	};
+	struct sbuf sb;
+	char buf[96];
+	uint32_t i;
+	int error;
+
+	sbuf_new_for_sysctl(&sb, NULL, 1024, req);
+	SOF_LOCK(sc);
+	if (r->hdr.size == 0) {
+		sbuf_printf(&sb, "no fw_ready yet");
+		goto out;
+	}
+	sof_fw_version_string(&r->version, buf, sizeof(buf));
+	sbuf_printf(&sb, "\n%s, build %u, %.12s %.10s, src hash 0x%08x, "
+	    "flags 0x%jx", buf, r->version.build, r->version.date,
+	    r->version.time, r->version.src_hash, (uintmax_t)r->flags);
+	sbuf_printf(&sb, "\nfw_ready boxes: dsp 0x%x+0x%x, host 0x%x+0x%x",
+	    r->dspbox_offset, r->dspbox_size, r->hostbox_offset,
+	    r->hostbox_size);
+	sbuf_printf(&sb, "\nextended data types 0x%x, %u windows:",
+	    sc->fw_ext_types, sc->fw_window.num_windows);
+	for (i = 0; i < sc->fw_window.num_windows &&
+	    i < SOF_IPC_MAX_ELEMS; i++) {
+		e = &sc->fw_window.window[i];
+		sbuf_printf(&sb, "\n  %-9s window %u offset 0x%05x size "
+		    "0x%05x flags 0x%x -> BAR4 0x%jx",
+		    e->type < SOF_IPC_REGION_COUNT ? rname[e->type] : "?",
+		    e->id, e->offset, e->size, e->flags,
+		    (uintmax_t)(SOF_SRAM_WINDOW_OFFSET(e->id) + e->offset));
+	}
+	if (sc->xman_have & SOF_XMAN_VERSION) {
+		sof_fw_version_string(&sc->xman_version, buf, sizeof(buf));
+		sbuf_printf(&sb, "\nextended manifest: %s, debug ABI "
+		    "0x%08x, IPC max %u, memory scan %u", buf,
+		    sc->xman_dbg_abi, sc->xman_ipc_msg_size,
+		    sc->xman_mem_scan);
+	}
+out:
+	SOF_UNLOCK(sc);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+/*
+ * The test message: a PM message carries a struct sof_ipc_pm_ctx (as
+ * Linux's context IPCs do), anything else is a bare command header.
+ */
+static int
+sof_ipc_test_one(struct sof_softc *sc, uint32_t cmd, int *fw_errorp)
+{
+	struct sof_ipc_pm_ctx ctx;
+	uint8_t reply[SOF_IPC_MSG_MAX_SIZE];
+	size_t len, rlen;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.hdr.cmd = cmd;
+	len = (cmd & SOF_GLB_TYPE_MASK) == SOF_IPC_GLB_PM_MSG ?
+	    sizeof(ctx) : sizeof(ctx.hdr);
+	ctx.hdr.size = (uint32_t)len;
+	rlen = sizeof(reply);
+	return (sof_ipc_tx(sc, &ctx, len, reply, &rlen, fw_errorp));
+}
+
+/*
+ * Write N: send the test message (dev.sof.N.ipc_test_cmd) N times and
+ * report replies, firmware errors, timeouts and latency. Stops at the first
+ * timeout, which reboots the firmware.
+ */
+static int
+sof_sysctl_ipc_test(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	sbintime_t t0;
+	uint64_t sum;
+	int error, val, i, ok, fwerr, nfwerr, lastfw, tmo, other, us;
+	int min, max;
+	uint32_t cmd;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val < 1 || val > 1000000)
+		return (EINVAL);
+	cmd = sc->ipc_test_cmd;
+	ok = nfwerr = tmo = other = lastfw = 0;
+	min = INT_MAX;
+	max = 0;
+	sum = 0;
+	error = 0;
+	for (i = 0; i < val; i++) {
+		t0 = sbinuptime();
+		error = sof_ipc_test_one(sc, cmd, &fwerr);
+		us = (int)((sbinuptime() - t0) / SBT_1US);
+		if (error == 0 || error == EIO) {
+			if (error == 0)
+				ok++;
+			else {
+				nfwerr++;
+				lastfw = fwerr;
+			}
+			sum += us;
+			min = MIN(min, us);
+			max = MAX(max, us);
+			error = 0;
+			continue;
+		}
+		if (error == ETIMEDOUT)
+			tmo++;
+		else
+			other++;
+		break;
+	}
+	SOF_LOCK(sc);
+	snprintf(sc->ipc_test_result, sizeof(sc->ipc_test_result),
+	    "0x%08x x%d: %d ok, %d firmware errors (last %d), %d timeouts, "
+	    "%d other (%d); %d/%ju/%d us", cmd, val, ok, nfwerr, lastfw, tmo,
+	    other, error, ok + nfwerr ? min : 0,
+	    ok + nfwerr ? (uintmax_t)(sum / (ok + nfwerr)) : 0, max);
+	device_printf(sc->dev, "ipc test %s\n", sc->ipc_test_result);
+	SOF_UNLOCK(sc);
+	return (error);
+}
+
+/*
+ * Write 1: stall core 0 and send the test message, which then times out;
+ * the timeout path logs it and reboots the firmware.
+ */
+static int
+sof_sysctl_ipc_force_timeout(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val, fwerr;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching || sc->fw_state != SOF_FW_READY) {
+		SOF_UNLOCK(sc);
+		return (ENXIO);
+	}
+	device_printf(sc->dev, "stalling core 0 to force an IPC timeout\n");
+	dsp_write4(sc, SOF_DSP_REG_ADSPCS, dsp_read4(sc, SOF_DSP_REG_ADSPCS) |
+	    SOF_DSP_ADSPCS_CSTALL(1));
+	SOF_UNLOCK(sc);
+	error = sof_ipc_test_one(sc, sc->ipc_test_cmd, &fwerr);
+	return (error == ETIMEDOUT ? 0 : (error == 0 ? EAGAIN : error));
+}
+
+/*
+ * Write "cmd [word ...]" (numbers in C notation): send that message, the
+ * size computed, and keep the reply's words in ipc_test_result. A
+ * debugging aid for T6 and later.
+ */
+static int
+sof_sysctl_ipc_send(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	uint32_t msg[SOF_IPC_MSG_MAX_SIZE / 4], reply[16];
+	char buf[256], *p, *end;
+	size_t n, rlen, i, off;
+	int error, fwerr;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	memset(msg, 0, sizeof(msg));
+	n = 1;	/* msg[0] is the size */
+	for (p = buf; *p != '\0' && n < nitems(msg); n++) {
+		while (*p == ' ' || *p == '\t' || *p == '\n')
+			p++;
+		if (*p == '\0')
+			break;
+		msg[n] = (uint32_t)strtoul(p, &end, 0);
+		if (end == p)
+			return (EINVAL);
+		p = end;
+	}
+	if (n < 2)
+		return (EINVAL);
+	msg[0] = (uint32_t)(n * 4);
+	rlen = sizeof(reply);
+	memset(reply, 0, sizeof(reply));
+	error = sof_ipc_tx(sc, msg, n * 4, reply, &rlen, &fwerr);
+	SOF_LOCK(sc);
+	off = snprintf(sc->ipc_test_result, sizeof(sc->ipc_test_result),
+	    "0x%08x: error %d (firmware %d), reply", msg[1], error, fwerr);
+	for (i = 0; i < rlen / 4 && off < sizeof(sc->ipc_test_result); i++)
+		off += snprintf(sc->ipc_test_result + off,
+		    sizeof(sc->ipc_test_result) - off, " %08x", reply[i]);
+	SOF_UNLOCK(sc);
+	return (error == EIO ? 0 : error);
+}
+
+/* Write 1: decode whatever the exception window holds. */
+static int
+sof_sysctl_oops(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching ||
+	    (dsp_read4(sc, SOF_DSP_REG_ADSPCS) & SOF_DSP_ADSPCS_CPA(1)) == 0)
+		error = ENXIO;
+	else
+		sof_dsp_dump_oops(sc, sc->region_off[SOF_IPC_REGION_EXCEPTION]);
+	SOF_UNLOCK(sc);
+	return (error);
+}
+
 static int
 sof_sysctl_regs(SYSCTL_HANDLER_ARGS)
 {
@@ -417,7 +806,8 @@ sof_sysctl_init(struct sof_softc *sc)
 	struct sysctl_ctx_list *ctx;
 	struct sysctl_oid_list *kids;
 
-	ctx = device_get_sysctl_ctx(sc->dev);
+	ctx = &sc->sysctl_ctx;
+	sysctl_ctx_init(ctx);
 	kids = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
 
 	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "dsp_state",
@@ -432,6 +822,71 @@ sof_sysctl_init(struct sof_softc *sc)
 	    sof_sysctl_rom_init, "I",
 	    "Write 1 to run the ROM handshake without an image; "
 	    "reads the last ROM status");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "fw_state",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_fw_state, "A", "Firmware state");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "boot",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_boot, "I", "Write 1 to boot the firmware again");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "fw_version",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_fw_version, "A", "Firmware version and ABI (fw_ready)");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "fw_info",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_fw_info, "A", "fw_ready, its windows and the manifest");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "ipc_timeout_ms", CTLFLAG_RW,
+	    &sc->ipc_timeout_ms, 0, "IPC reply timeout");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "ipc_recover", CTLFLAG_RW,
+	    &sc->ipc_recover, 0,
+	    "Reboot the firmware after an IPC timeout or a DSP panic");
+	SYSCTL_ADD_U32(ctx, kids, OID_AUTO, "ipc_test_cmd", CTLFLAG_RW,
+	    &sc->ipc_test_cmd, 0, "Command word of the test message");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "ipc_test",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_ipc_test, "I", "Write N to send the test message N times");
+	SYSCTL_ADD_STRING(ctx, kids, OID_AUTO, "ipc_test_result", CTLFLAG_RD,
+	    sc->ipc_test_result, 0, "Result of the last ipc_test");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "ipc_force_timeout",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_ipc_force_timeout, "I",
+	    "Write 1 to stall core 0 and time an IPC out");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "ipc_last_us", CTLFLAG_RD,
+	    &sc->ipc_last_us, 0, "Round trip of the last IPC");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "ipc_max_us", CTLFLAG_RD,
+	    &sc->ipc_max_us, 0, "Longest IPC round trip");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_tx", CTLFLAG_RD,
+	    &sc->cnt_ipc_tx, 0, "IPC messages sent");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_timeouts", CTLFLAG_RD,
+	    &sc->cnt_ipc_timeout, 0, "IPC timeouts");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_errors", CTLFLAG_RD,
+	    &sc->cnt_ipc_error, 0, "IPC replies with an error");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_stray_replies", CTLFLAG_RD,
+	    &sc->cnt_ipc_stray_reply, 0, "Replies with no message in flight");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "panics", CTLFLAG_RD,
+	    &sc->cnt_panic, 0, "DSP panics");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "recoveries", CTLFLAG_RD,
+	    &sc->cnt_recover, 0, "Firmware reboots after a timeout or panic");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "ipc_send",
+	    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_ipc_send, "A",
+	    "Write \"cmd [word ...]\" to send one message; see ipc_test_result");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "oops",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_oops, "I",
+	    "Write 1 to print the FW status and the exception window decoded");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "dtrace", CTLFLAG_RW,
+	    &sc->dtrace_enable, 0,
+	    "DMA trace at the next boot (hw.sof.dtrace)");
+	SYSCTL_ADD_BOOL(ctx, kids, OID_AUTO, "dtrace_running", CTLFLAG_RD,
+	    &sc->dtrace_running, 0, "DMA trace running");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_positions", CTLFLAG_RD,
+	    &sc->cnt_trace, 0, "DMA trace position updates");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_bytes", CTLFLAG_RD,
+	    &sc->dtrace_written, 0, "DMA trace bytes written by the DSP");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "dtrace_lost", CTLFLAG_RD,
+	    &sc->dtrace_lost, 0, "DMA trace bytes overwritten before read");
+	SYSCTL_ADD_STRING(ctx, kids, OID_AUTO, "fw_name", CTLFLAG_RD,
+	    sc->fw_name, 0, "Firmware image (hw.sof.fw_name)");
 	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "regs",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    sof_sysctl_regs, "A", "Controller, DSP and IPC registers");
@@ -493,7 +948,7 @@ sof_attach(device_t dev)
 	struct sof_softc *sc = device_get_softc(dev);
 	sbintime_t t0;
 	uint32_t cs_off, cs_on, cs_down, rom, v;
-	int count, error, up_us;
+	int boot, count, error, up_us;
 
 	sc->dev = dev;
 	sc->chip = sof_find_chip(dev);
@@ -602,6 +1057,20 @@ sof_attach(device_t dev)
 		goto fail;
 
 	sof_sysctl_init(sc);
+	(void)sof_trace_attach(sc);
+
+	boot = 1;
+	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
+	strlcpy(sc->fw_name, SOF_FW_DEFAULT, sizeof(sc->fw_name));
+	TUNABLE_STR_FETCH("hw.sof.fw_name", sc->fw_name, sizeof(sc->fw_name));
+	sc->ipc_timeout_ms = SOF_IPC_TIMEOUT_MS;
+	sc->ipc_recover = 1;
+	sc->ipc_test_cmd = SOF_IPC_GLB_PM_MSG | SOF_IPC_PM_CTX_SIZE;
+	TASK_INIT(&sc->boot_task, 0, sof_boot_task, sc);
+	if (boot) {
+		sc->fw_state = SOF_FW_BOOTING;
+		taskqueue_enqueue(taskqueue_thread, &sc->boot_task);
+	}
 	return (0);
 
 fail:
@@ -619,7 +1088,21 @@ sof_detach(device_t dev)
 	struct sof_softc *sc = device_get_softc(dev);
 
 	SOF_LOCK(sc);
+	if (sc->fw_state == SOF_FW_BOOTING) {
+		SOF_UNLOCK(sc);
+		device_printf(dev, "firmware boot in progress, try again\n");
+		return (EBUSY);
+	}
 	sc->detaching = true;
+	sof_ipc_drain(sc);
+	SOF_UNLOCK(sc);
+	/* Waits for running handlers; they see `detaching' and return. */
+	sysctl_ctx_free(&sc->sysctl_ctx);
+	sof_trace_detach(sc);
+	taskqueue_drain(taskqueue_thread, &sc->boot_task);
+
+	SOF_LOCK(sc);
+	sof_trace_stop(sc);
 	sof_dsp_ipc_int_enable(sc, false);
 	dsp_write4(sc, SOF_DSP_REG_ADSPIC2, dsp_read4(sc, SOF_DSP_REG_ADSPIC2) &
 	    ~SOF_DSP_ADSPIC2_SNDW);
@@ -631,6 +1114,8 @@ sof_detach(device_t dev)
 	sof_hda_stop_chip(sc);
 	SOF_UNLOCK(sc);
 
+	/* The DSP is down: nothing writes into the trace buffer any more. */
+	sof_trace_free(sc);
 	sof_release(sc);
 	mtx_destroy(&sc->intr_mtx);
 	mtx_destroy(&sc->mtx);
@@ -651,6 +1136,7 @@ static driver_t sof_driver = {
 };
 
 DRIVER_MODULE(snd_sof, pci, sof_driver, NULL, NULL);
+MODULE_DEPEND(snd_sof, firmware, 1, 1, 1);
 MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, snd_sof, sof_pnp,
     nitems(sof_pnp));
 MODULE_VERSION(snd_sof, 1);
