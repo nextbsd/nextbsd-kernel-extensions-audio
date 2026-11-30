@@ -1,0 +1,11 @@
+# Build products of an in-place module build.
+*.o
+*.ko
+*.ko.*
+.depend*
+export_syms
+machine
+x86
+i386
+*_if.h
+opt_*.h
