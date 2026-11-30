@@ -29,6 +29,9 @@
 #define _SOF_VAR_H_
 
 #include <sys/_task.h>
+#include <sys/sysctl.h>
+
+#include "sof_ipc3.h"
 
 /*
  * The softc of sof(4), the Intel audio DSP driver (E39). One instance per
@@ -50,7 +53,7 @@ enum sof_fw_state {
 	SOF_FW_NONE,		/* not booted */
 	SOF_FW_BOOTING,		/* boot task running */
 	SOF_FW_ENTERED,		/* ROM handed over to the base firmware */
-	SOF_FW_READY,		/* fw_ready received (T5 parses it) */
+	SOF_FW_READY,		/* fw_ready received and accepted */
 	SOF_FW_FAILED,
 };
 
@@ -95,9 +98,53 @@ struct sof_softc {
 	enum sof_fw_state	 fw_state;
 	int			 fw_error;
 	struct task		 boot_task;
+	/*
+	 * The driver's own sysctls, freed first in detach: that waits for
+	 * running handlers, so none touches the softc after detach.
+	 */
+	struct sysctl_ctx_list	 sysctl_ctx;
 	uint32_t		 fw_ready_msg;
+	bool			 boot_reset;	/* the boot task resets the DSP first */
 	bool			 detaching;
 	int			 debug;
+
+	/* The image's extended manifest (sof_fw_parse_ext_man()). */
+	uint32_t		 xman_have;	/* SOF_XMAN_* */
+	struct sof_ipc_fw_version xman_version;
+	struct sof_ipc_cc_version xman_cc;
+	struct sof_ipc_window	 xman_window;
+	uint32_t		 xman_dbg_abi;
+	uint32_t		 xman_ipc_msg_size;
+	uint32_t		 xman_mem_scan;
+
+	/* fw_ready and its extended data (T5). */
+	struct sof_ipc_fw_ready	 fw_ready;
+	struct sof_ipc_window	 fw_window;
+	struct sof_ipc_cc_version fw_cc;
+	bool			 fw_have_cc;
+	uint32_t		 fw_ext_types;	/* bit per SOF_IPC_EXT_* seen */
+	bus_size_t		 region_off[SOF_IPC_REGION_COUNT];	/* BAR4 */
+	uint32_t		 region_size[SOF_IPC_REGION_COUNT];
+	bus_size_t		 host_box;	/* downlink: our messages, replies */
+	bus_size_t		 dsp_box;	/* uplink: the DSP's messages */
+
+	/* IPC3 transport: one message in flight. */
+	bool			 ipc_tx_busy;
+	bool			 ipc_tx_done;
+	uint32_t		 ipc_tx_cmd;
+	int			 ipc_tx_error;	/* errno for the sender */
+	int32_t			 ipc_fw_error;	/* the reply's error field */
+	uint8_t			 ipc_reply[SOF_IPC_MSG_MAX_SIZE];
+	size_t			 ipc_reply_len;
+	size_t			 ipc_reply_max;
+	int			 ipc_timeout_ms;
+	int			 ipc_recover;	/* reboot the firmware on timeout/panic */
+	int			 ipc_last_us;
+	int			 ipc_max_us;
+	uint32_t		 last_rx_cmd;
+	uint32_t		 panic_code;
+	uint32_t		 ipc_test_cmd;
+	char			 ipc_test_result[128];
 
 	/* IPC: the last messages seen in each direction. */
 	uint32_t		 ipc_ack_seq;	/* bumped by each HIPCIDA DONE */
@@ -116,12 +163,25 @@ struct sof_softc {
 	uint64_t		 cnt_stray;	/* filter saw nothing */
 	uint64_t		 cnt_ipc_ack;	/* HIPCIDA DONE */
 	uint64_t		 cnt_ipc_rx;	/* HIPCTDR BUSY */
+	uint64_t		 cnt_ipc_tx;
+	uint64_t		 cnt_ipc_timeout;
+	uint64_t		 cnt_ipc_error;	/* replies with error < 0 */
+	uint64_t		 cnt_ipc_stray_reply;
+	uint64_t		 cnt_panic;
+	uint64_t		 cnt_recover;
+	uint64_t		 cnt_trace;
 	uint64_t		 cnt_cldma;
 	uint64_t		 cnt_sdw;
 	uint64_t		 cnt_stream;
 	uint64_t		 cnt_ctrl;
 	int			 unhandled_run;	/* interrupts in a row with nothing to do */
 };
+
+#define	SOF_XMAN_VERSION	0x01
+#define	SOF_XMAN_WINDOW		0x02
+#define	SOF_XMAN_CC		0x04
+#define	SOF_XMAN_DBG_ABI	0x08
+#define	SOF_XMAN_CONFIG		0x10
 
 #define	SOF_LOCK(sc)		mtx_lock(&(sc)->mtx)
 #define	SOF_UNLOCK(sc)		mtx_unlock(&(sc)->mtx)
@@ -158,6 +218,27 @@ const char *sof_fsr_module_name(uint32_t);
 /* sof_loader.c: firmware boot through the code-loader stream. */
 int	sof_boot_firmware(struct sof_softc *);
 const char *sof_rom_error_name(uint32_t);
+
+/* sof_ipc.c: the IPC3 transport, fw_ready, the extended manifest. */
+ssize_t	sof_fw_parse_ext_man(struct sof_softc *, const uint8_t *, size_t);
+void	sof_fw_version_string(const struct sof_ipc_fw_version *, char *,
+	    size_t);
+void	sof_mbox_read(struct sof_softc *, bus_size_t, void *, size_t);
+int	sof_ipc_tx(struct sof_softc *, const void *, size_t, void *, size_t *,
+	    int *);
+void	sof_ipc_reply(struct sof_softc *, uint32_t);
+void	sof_ipc_rx(struct sof_softc *, uint32_t, uint32_t);
+void	sof_ipc_drain(struct sof_softc *);
+
+/* sof_debug.c: IPC logging, DSP panics, the firmware trace. */
+const char *sof_ipc_glb_name(uint32_t);
+const char *sof_panic_name(uint32_t);
+void	sof_ipc_log_tx(struct sof_softc *, const void *, size_t);
+void	sof_ipc_log_rx(struct sof_softc *, uint32_t, uint32_t);
+void	sof_ipc_log_reply(struct sof_softc *, uint32_t,
+	    const struct sof_ipc_reply *);
+void	sof_dsp_dump_oops(struct sof_softc *, bus_size_t);
+void	sof_trace_rx(struct sof_softc *, const struct sof_ipc_cmd_hdr *);
 
 /* sof_pci.c */
 void	sof_intctl_update(struct sof_softc *, uint32_t, uint32_t);

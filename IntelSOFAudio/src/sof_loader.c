@@ -12,9 +12,8 @@
  * hda_cl_trigger() and hda_cl_cleanup() in Linux
  * sound/soc/sof/intel/hda-loader.c), the stream programming it uses
  * (hda_dsp_stream_hw_params(), hda_dsp_stream_reset(),
- * hda_dsp_stream_spib_config() and the BDL setup in hda-stream.c), the
- * extended manifest check (sound/soc/sof/ipc3-loader.c) and the ROM error
- * codes (hda.h), all dual GPL-2.0-only OR BSD-3-Clause and used here under
+ * hda_dsp_stream_spib_config() and the BDL setup in hda-stream.c) and the
+ * ROM error codes (hda.h), all dual GPL-2.0-only OR BSD-3-Clause and used here under
  * BSD-3-Clause. Rewritten for firmware(9), busdma(9) and bus_space(9).
  *
  * Redistribution and use in source and binary forms, with or without
@@ -308,26 +307,6 @@ sof_rom_error_name(uint32_t err)
 }
 
 /*
- * The extended manifest in front of an IPC3 image is metadata for the
- * host; the DSP gets what follows it (sof_ipc3_fw_parse_ext_man()).
- */
-#define	SOF_EXT_MAN_MAGIC	0x6e614d58	/* "XMan" */
-
-static size_t
-sof_fw_payload_offset(const uint8_t *data, size_t size)
-{
-	uint32_t magic, full;
-
-	if (size < 16)
-		return (0);
-	magic = le32dec(data);
-	full = le32dec(data + 4);
-	if (magic != SOF_EXT_MAN_MAGIC || full >= size)
-		return (0);
-	return (full);
-}
-
-/*
  * Boot the base firmware (hda_dsp_cl_boot_firmware(), cold boot, no IMR):
  * copy the image into a DMA buffer behind an output stream, run the ROM
  * handshake with that stream's tag, start the stream and wait for the ROM
@@ -343,7 +322,8 @@ sof_boot_firmware(struct sof_softc *sc)
 	const struct firmware *fw;
 	struct sof_dma buf, bdl;
 	sbintime_t t0;
-	size_t off, len;
+	ssize_t off;
+	size_t len;
 	uint32_t err, status;
 	int error, i, index, tag, ms;
 
@@ -356,7 +336,12 @@ sof_boot_firmware(struct sof_softc *sc)
 		    sc->fw_name);
 		return (ENOENT);
 	}
-	off = sof_fw_payload_offset(fw->data, fw->datasize);
+	/* The extended manifest is for the host; the DSP gets the rest. */
+	off = sof_fw_parse_ext_man(sc, fw->data, fw->datasize);
+	if (off < 0) {
+		firmware_put(fw, FIRMWARE_UNLOAD);
+		return (EFTYPE);
+	}
 	len = fw->datasize - off;
 	if (len < 2 * PAGE_SIZE || len > SOF_BDL_ENTRIES * PAGE_SIZE) {
 		device_printf(sc->dev, "%s: bad image size %zu\n",
