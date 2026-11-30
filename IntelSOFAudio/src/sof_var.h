@@ -57,6 +57,15 @@ enum sof_fw_state {
 	SOF_FW_FAILED,
 };
 
+/* A DMA buffer: one physically contiguous segment. */
+struct sof_dma {
+	bus_dma_tag_t	 tag;
+	bus_dmamap_t	 map;
+	void		*vaddr;
+	bus_addr_t	 paddr;
+	bus_size_t	 size;
+};
+
 struct sof_softc {
 	device_t		 dev;
 	const struct sof_chip	*chip;
@@ -132,6 +141,7 @@ struct sof_softc {
 	bool			 ipc_tx_busy;
 	bool			 ipc_tx_done;
 	uint32_t		 ipc_tx_cmd;
+	sbintime_t		 ipc_tx_t0;
 	int			 ipc_tx_error;	/* errno for the sender */
 	int32_t			 ipc_fw_error;	/* the reply's error field */
 	uint8_t			 ipc_reply[SOF_IPC_MSG_MAX_SIZE];
@@ -169,7 +179,24 @@ struct sof_softc {
 	uint64_t		 cnt_ipc_stray_reply;
 	uint64_t		 cnt_panic;
 	uint64_t		 cnt_recover;
-	uint64_t		 cnt_trace;
+	uint64_t		 cnt_trace;	/* DMA trace position updates */
+
+	/* Trace (T19): /dev/sofN/{etrace,trace,fw_version} and the DMA trace. */
+	struct cdev		*cdev_etrace;
+	struct cdev		*cdev_trace;
+	struct cdev		*cdev_fwver;
+	int			 dtrace_enable;	/* hw.sof.dtrace */
+	bool			 dtrace_running;
+	struct sof_dma		 dtrace_buf;
+	struct sof_dma		 dtrace_bdl;
+	uint32_t		 dtrace_size;
+	uint32_t		 dtrace_host_off;	/* DSP's write offset */
+	uint32_t		 dtrace_read_off;	/* the reader's */
+	uint64_t		 dtrace_written;	/* bytes, from the positions */
+	uint64_t		 dtrace_read;
+	uint64_t		 dtrace_lost;
+	uint32_t		 dtrace_overflow;	/* DSP-side, last report */
+	bool			 dtrace_open;
 	uint64_t		 cnt_cldma;
 	uint64_t		 cnt_sdw;
 	uint64_t		 cnt_stream;
@@ -216,6 +243,13 @@ const char *sof_fsr_state_name(uint32_t);
 const char *sof_fsr_module_name(uint32_t);
 
 /* sof_loader.c: firmware boot through the code-loader stream. */
+int	sof_dma_alloc(struct sof_softc *, struct sof_dma *, bus_size_t);
+void	sof_dma_free(struct sof_dma *);
+int	sof_stream_prepare(struct sof_softc *, int, int, struct sof_dma *,
+	    bus_size_t, struct sof_dma *, uint16_t, bool);
+void	sof_stream_run(struct sof_softc *, int);
+int	sof_stream_stop(struct sof_softc *, int);
+void	sof_stream_release(struct sof_softc *, int, bool);
 int	sof_boot_firmware(struct sof_softc *);
 const char *sof_rom_error_name(uint32_t);
 
@@ -236,8 +270,15 @@ const char *sof_panic_name(uint32_t);
 void	sof_ipc_log_tx(struct sof_softc *, const void *, size_t);
 void	sof_ipc_log_rx(struct sof_softc *, uint32_t, uint32_t);
 void	sof_ipc_log_reply(struct sof_softc *, uint32_t,
-	    const struct sof_ipc_reply *);
+	    const struct sof_ipc_reply *, const void *, size_t);
 void	sof_dsp_dump_oops(struct sof_softc *, bus_size_t);
+
+/* sof_trace.c: the trace devices and the DMA trace. */
+int	sof_trace_attach(struct sof_softc *);
+void	sof_trace_detach(struct sof_softc *);
+void	sof_trace_start(struct sof_softc *);
+void	sof_trace_stop(struct sof_softc *);
+void	sof_trace_free(struct sof_softc *);
 void	sof_trace_rx(struct sof_softc *, const struct sof_ipc_cmd_hdr *);
 
 /* sof_pci.c */
