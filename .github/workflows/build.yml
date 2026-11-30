@@ -1,0 +1,90 @@
+name: Build audio kexts
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'tools/**'
+      - '*/kext.env'
+      - '*/Makefile'
+      - '*/src/**'
+  pull_request:
+    paths:
+      - '.github/workflows/build.yml'
+      - 'tools/**'
+      - '*/kext.env'
+      - '*/Makefile'
+      - '*/src/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Each top-level directory with a kext.env is one kext, built from its own
+  # Makefile against the kernel SDK from nextbsd-kernel's `continuous`
+  # release, the way nextbsd-kernel-extensions builds its local kexts. The
+  # audio DSP hardware is x86 only, so this is amd64 only. Build and check;
+  # packaging and publishing are T21 (#3).
+  kexts:
+    name: kexts (amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/nextbsd/nextbsd-toolchain:amd64-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: nbka
+
+      - name: Kernel SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nbka/tools/fetch-kernel-sdk.sh amd64
+
+      - name: Host build tools
+        run: |
+          cd /usr/src
+          ./tools/build/make.py --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=amd64 TARGET_ARCH=amd64 kernel-toolchain -j"$(nproc)"
+
+      - name: Lay the kernel SDK over the source tree
+        run: cp -R "$KERNEL_SDK/sys/." /usr/src/sys/
+
+      - name: Build
+        run: |
+          set -e
+          for env in nbka/*/kext.env; do
+            d=$(cd "$(dirname "$env")" && pwd)
+            echo "==> $d"
+            (cd /usr/src && ./tools/build/make.py --cross-bindir="${CROSS_BINDIR}" \
+              TARGET=amd64 TARGET_ARCH=amd64 \
+              buildenv BUILDENV_SHELL="make -C $d -j$(nproc) SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj")
+          done
+
+      - name: Wrap each module in a bundle
+        run: |
+          set -e
+          mkdir -p kexts
+          for env in nbka/*/kext.env; do
+            d=$(dirname "$env")
+            name=$(basename "$d")
+            ko=$(sed -n 's/^KEXT_KO=//p' "$env")
+            # buildenv may put objects under /usr/obj instead of beside the source.
+            path=$(find "$d" /usr/obj -type f -name "$ko" -path "*/$name/*" 2>/dev/null | head -1)
+            [ -n "$path" ] || { echo "::error::$name: $ko was not built"; exit 1; }
+            sh nbka/tools/mkkext.sh "$d" "$path" kexts "$(cat /tmp/kernel-build-id/KERNEL-ABI-VERSION)"
+          done
+
+      # Every undefined symbol must be one the kernel exports, or kldload
+      # fails with ENOEXEC.
+      - name: Check every kext resolves
+        run: python3 nbka/tools/check-kext-symbols.py "$KERNEL_SDK/kernel.symbols" kexts
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-kexts-amd64
+          path: kexts
+          if-no-files-found: error

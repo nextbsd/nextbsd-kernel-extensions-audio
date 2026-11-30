@@ -1,0 +1,656 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Joseph Maloney
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+/*
+ * sof(4): the Intel HD Audio controller in DSP mode (E39 T3).
+ *
+ * This is the newbus side: probe, the two BARs, the interrupt (MSI, a filter
+ * plus an ithread), and the sysctl tree under dev.sof.N. The register
+ * sequences are in sof_hda.c. The in-kernel hdac(4) leaves the device alone
+ * when hw.snd.hdac.dsp_driver says so (nextbsd-kernel patch 0114); sof
+ * probes at low priority, so hdac keeps any controller it wants.
+ *
+ * Phase 1 scope: the controller is initialised and the DSP's processing
+ * pipe enabled at attach; core 0 is powered up and down once as a check
+ * and then left off. Firmware boot is T4.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/bus.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/module.h>
+#include <sys/mutex.h>
+#include <sys/sbuf.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+
+#include <machine/bus.h>
+#include <machine/resource.h>
+#include <sys/rman.h>
+
+#include <dev/pci/pcireg.h>
+#include <dev/pci/pcivar.h>
+#include <dev/sound/pci/hda/hdac_reg.h>
+
+#include "sof_regs.h"
+#include "sof_var.h"
+
+#define	SOF_VENDOR_INTEL	0x8086
+#define	SOF_INTR_STORM_LIMIT	1000
+
+static const struct sof_chip sof_chips[] = {
+	{
+		.device = 0x51c8,
+		.desc = "Intel Alder Lake-P audio DSP",
+		.cores = SOF_TGL_CORES,
+		.init_core_mask = SOF_TGL_INIT_CORE_MASK,
+		.host_cores_mask = SOF_TGL_HOST_CORES_MASK,
+		.rom_init_timeout_us = SOF_TGL_ROM_INIT_TIMEOUT_US,
+	},
+};
+
+/* For MODULE_PNP_INFO, so the kext's personality can be generated. */
+static const struct sof_pnp {
+	uint16_t	vendor;
+	uint16_t	device;
+	const char	*desc;
+} sof_pnp[] = {
+	{ SOF_VENDOR_INTEL, 0x51c8, "Intel Alder Lake-P audio DSP" },
+};
+
+static int	sof_probe(device_t);
+static int	sof_attach(device_t);
+static int	sof_detach(device_t);
+
+static const struct sof_chip *
+sof_find_chip(device_t dev)
+{
+	size_t i;
+
+	if (pci_get_vendor(dev) != SOF_VENDOR_INTEL)
+		return (NULL);
+	for (i = 0; i < nitems(sof_chips); i++)
+		if (sof_chips[i].device == pci_get_device(dev))
+			return (&sof_chips[i]);
+	return (NULL);
+}
+
+/*
+ * The BIOS presents the controller as audio (0x0401) when the DSP is
+ * enabled, and as plain HDA (0x0403) when it is not. Prog-if 0x80 on an
+ * HDA class also means a DSP.
+ */
+static bool
+sof_dsp_enabled(device_t dev)
+{
+	if (pci_get_class(dev) != PCIC_MULTIMEDIA)
+		return (false);
+	if (pci_get_subclass(dev) == PCIS_MULTIMEDIA_AUDIO)
+		return (true);
+	return (pci_get_subclass(dev) == PCIS_MULTIMEDIA_HDA &&
+	    pci_get_progif(dev) == 0x80);
+}
+
+static int
+sof_probe(device_t dev)
+{
+	const struct sof_chip *chip;
+
+	chip = sof_find_chip(dev);
+	if (chip == NULL || !sof_dsp_enabled(dev))
+		return (ENXIO);
+	device_set_desc(dev, chip->desc);
+	return (BUS_PROBE_LOW_PRIORITY);
+}
+
+void
+sof_intctl_update(struct sof_softc *sc, uint32_t mask, uint32_t val)
+{
+	uint32_t v;
+
+	mtx_lock_spin(&sc->intr_mtx);
+	v = hda_read4(sc, HDAC_INTCTL);
+	hda_write4(sc, HDAC_INTCTL, (v & ~mask) | (val & mask));
+	mtx_unlock_spin(&sc->intr_mtx);
+}
+
+/*
+ * The filter claims the interrupt when the controller's global status is
+ * set, masks GIE and leaves the work to the thread, which unmasks it.
+ */
+static int
+sof_intr_filter(void *arg)
+{
+	struct sof_softc *sc = arg;
+	uint32_t sts, v;
+
+	sts = hda_read4(sc, HDAC_INTSTS);
+	if (sts == 0xffffffff || (sts & HDAC_INTSTS_GIS) == 0) {
+		sc->cnt_stray++;
+		return (FILTER_STRAY);
+	}
+	mtx_lock_spin(&sc->intr_mtx);
+	sc->cnt_intr++;
+	v = hda_read4(sc, HDAC_INTCTL);
+	hda_write4(sc, HDAC_INTCTL, v & ~HDAC_INTCTL_GIE);
+	mtx_unlock_spin(&sc->intr_mtx);
+	return (FILTER_SCHEDULE_THREAD);
+}
+
+static void
+sof_intr_thread(void *arg)
+{
+	struct sof_softc *sc = arg;
+	uint64_t handled;
+	uint32_t adspis, adspis2, sts;
+	int i;
+
+	SOF_LOCK(sc);
+	if (sc->detaching) {
+		SOF_UNLOCK(sc);
+		return;
+	}
+	handled = sc->cnt_ipc_ack + sc->cnt_ipc_rx + sc->cnt_cldma +
+	    sc->cnt_sdw + sc->cnt_stream + sc->cnt_ctrl;
+	sts = hda_read4(sc, HDAC_INTSTS);
+
+	adspis = dsp_read4(sc, SOF_DSP_REG_ADSPIS);
+	if (adspis != 0xffffffff) {
+		if (adspis & SOF_DSP_ADSPIS_IPC)
+			sof_dsp_ipc_irq(sc);
+		if (adspis & SOF_DSP_ADSPIS_CL_DMA) {
+			sc->cnt_cldma++;
+			wakeup(&sc->cnt_cldma);
+		}
+	}
+
+	/*
+	 * SoundWire link interrupts come through ADSPIS2. The SoundWire bus
+	 * (T9) registers sdw_intr and enables ADSPIC2.SNDW; until then the
+	 * source stays masked.
+	 */
+	adspis2 = dsp_read4(sc, SOF_DSP_REG_ADSPIS2);
+	if (adspis2 != 0xffffffff && (adspis2 & SOF_DSP_ADSPIS2_SNDW)) {
+		sc->cnt_sdw++;
+		if (sc->sdw_intr != NULL)
+			sc->sdw_intr(sc->sdw_arg);
+		else
+			dsp_write4(sc, SOF_DSP_REG_ADSPIC2,
+			    dsp_read4(sc, SOF_DSP_REG_ADSPIC2) &
+			    ~SOF_DSP_ADSPIC2_SNDW);
+	}
+
+	/* Stream and controller status: no streams run yet (T4, T7). */
+	if (sts != 0xffffffff) {
+		for (i = 0; i < sc->nstreams; i++) {
+			if ((sts & (1u << i)) == 0)
+				continue;
+			sc->cnt_stream++;
+			hda_write1(sc, SOF_HDA_SD_BASE + i * SOF_HDA_SD_SIZE +
+			    SOF_HDA_SD_STS, SOF_HDA_SD_STS_INT_MASK);
+		}
+		if (sts & HDAC_INTSTS_CIS) {
+			sc->cnt_ctrl++;
+			hda_write2(sc, HDAC_STATESTS,
+			    HDAC_STATESTS_SDIWAKE_MASK);
+			hda_write1(sc, HDAC_RIRBSTS,
+			    HDAC_RIRBSTS_RINTFL | HDAC_RIRBSTS_RIRBOIS);
+		}
+	}
+
+	/*
+	 * A source this driver does not know about would raise the
+	 * interrupt again as soon as GIE is back on. After
+	 * SOF_INTR_STORM_LIMIT such rounds in a row, leave GIE off.
+	 */
+	if (sc->cnt_ipc_ack + sc->cnt_ipc_rx + sc->cnt_cldma + sc->cnt_sdw +
+	    sc->cnt_stream + sc->cnt_ctrl == handled) {
+		if (++sc->unhandled_run == SOF_INTR_STORM_LIMIT) {
+			device_printf(sc->dev, "%d interrupts with nothing to "
+			    "do (INTSTS 0x%08x ADSPIS 0x%08x ADSPIS2 0x%08x); "
+			    "interrupts left off\n", SOF_INTR_STORM_LIMIT,
+			    sts, adspis, adspis2);
+			SOF_UNLOCK(sc);
+			return;
+		}
+	} else
+		sc->unhandled_run = 0;
+	SOF_UNLOCK(sc);
+
+	sof_intctl_update(sc, HDAC_INTCTL_GIE, HDAC_INTCTL_GIE);
+}
+
+static const char *
+sof_core_state(uint32_t adspcs, uint32_t cm)
+{
+	if ((adspcs & SOF_DSP_ADSPCS_CPA(cm)) == 0)
+		return ((adspcs & SOF_DSP_ADSPCS_SPA(cm)) ? "powering up" :
+		    "off");
+	if ((adspcs & SOF_DSP_ADSPCS_SPA(cm)) == 0)
+		return ("powering down");
+	if (adspcs & (SOF_DSP_ADSPCS_CRST(cm) | SOF_DSP_ADSPCS_CSTALL(cm)))
+		return ("on, held in reset");
+	return ("on, running");
+}
+
+static int
+sof_sysctl_dsp_state(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	struct sbuf sb;
+	uint32_t adspcs, status;
+	int error;
+
+	sbuf_new_for_sysctl(&sb, NULL, 128, req);
+	SOF_LOCK(sc);
+	if (sc->detaching) {
+		SOF_UNLOCK(sc);
+		sbuf_delete(&sb);
+		return (ENXIO);
+	}
+	adspcs = dsp_read4(sc, SOF_DSP_REG_ADSPCS);
+	sbuf_printf(&sb, "core0 %s (ADSPCS 0x%08x)",
+	    sof_core_state(adspcs, 1), adspcs);
+	/*
+	 * SRAM window 0 is only read while core 0 has power. It reads all
+	 * ones until the ROM runs.
+	 */
+	if (adspcs & SOF_DSP_ADSPCS_CPA(1)) {
+		status = dsp_read4(sc, SOF_DSP_SRAM_ROM_STATUS);
+		if (status == 0xffffffff)
+			sbuf_printf(&sb, ", ROM status not readable");
+		else
+			sbuf_printf(&sb, ", ROM status 0x%08x (%s, %s, "
+			    "wait %u)", status, sof_fsr_module_name(status),
+			    sof_fsr_state_name(status),
+			    (status & SOF_FSR_WAIT_STATE_MASK) >>
+			    SOF_FSR_WAIT_STATE_SHIFT);
+	}
+	SOF_UNLOCK(sc);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+/* 1 = power core 0 up (held in reset and stalled), 0 = power it down. */
+static int
+sof_sysctl_core0_power(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val;
+
+	SOF_LOCK(sc);
+	val = (dsp_read4(sc, SOF_DSP_REG_ADSPCS) & SOF_DSP_ADSPCS_CPA(1)) ?
+	    1 : 0;
+	SOF_UNLOCK(sc);
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	SOF_LOCK(sc);
+	if (sc->detaching)
+		error = ENXIO;
+	else if (val)
+		error = sof_dsp_core_power_up(sc, 1);
+	else
+		error = sof_dsp_core_reset_power_down(sc, 1);
+	SOF_UNLOCK(sc);
+	return (error);
+}
+
+/*
+ * Writing 1 runs the ROM handshake (sof_dsp_rom_init()) with code-loader
+ * stream tag 1 and no image, logs the ROM status, and powers core 0 down
+ * again. Reading returns the last ROM status seen.
+ */
+static int
+sof_sysctl_rom_init(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	sbintime_t t0;
+	uint32_t status, seq0;
+	int error, val, us;
+
+	val = (int)sc->rom_status_last;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching) {
+		SOF_UNLOCK(sc);
+		return (ENXIO);
+	}
+	seq0 = sc->ipc_ack_seq;
+	t0 = sbinuptime();
+	error = sof_dsp_rom_init(sc, 1, &status);
+	us = (int)((sbinuptime() - t0) / SBT_1US);
+	sc->rom_status_last = status;
+	if (error == 0) {
+		device_printf(sc->dev, "ROM init: status 0x%08x (%s, %s, "
+		    "wait %u) after %d us, %u IPC interrupt(s)\n", status,
+		    sof_fsr_module_name(status), sof_fsr_state_name(status),
+		    (status & SOF_FSR_WAIT_STATE_MASK) >>
+		    SOF_FSR_WAIT_STATE_SHIFT, us, sc->ipc_ack_seq - seq0);
+		sof_dsp_ipc_int_enable(sc, false);
+		error = sof_dsp_core_reset_power_down(sc,
+		    sc->chip->host_cores_mask);
+	}
+	SOF_UNLOCK(sc);
+	return (error);
+}
+
+static int
+sof_sysctl_regs(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	struct sbuf sb;
+	int error;
+
+	sbuf_new_for_sysctl(&sb, NULL, 512, req);
+	SOF_LOCK(sc);
+	if (sc->detaching) {
+		SOF_UNLOCK(sc);
+		sbuf_delete(&sb);
+		return (ENXIO);
+	}
+	sbuf_printf(&sb, "\nGCAP 0x%04x GCTL 0x%08x STATESTS 0x%04x "
+	    "INTCTL 0x%08x INTSTS 0x%08x D0I3C 0x%02x",
+	    hda_read2(sc, HDAC_GCAP), hda_read4(sc, HDAC_GCTL),
+	    hda_read2(sc, HDAC_STATESTS), hda_read4(sc, HDAC_INTCTL),
+	    hda_read4(sc, HDAC_INTSTS), hda_read1(sc, SOF_HDA_VS_D0I3C));
+	if (sc->pp_off != 0)
+		sbuf_printf(&sb, "\nPPCTL 0x%08x PPSTS 0x%08x",
+		    hda_read4(sc, sc->pp_off + SOF_HDA_PP_PPCTL),
+		    hda_read4(sc, sc->pp_off + SOF_HDA_PP_PPSTS));
+	sbuf_printf(&sb, "\nADSPCS 0x%08x ADSPIC 0x%08x ADSPIS 0x%08x "
+	    "ADSPIC2 0x%08x ADSPIS2 0x%08x",
+	    dsp_read4(sc, SOF_DSP_REG_ADSPCS), dsp_read4(sc, SOF_DSP_REG_ADSPIC),
+	    dsp_read4(sc, SOF_DSP_REG_ADSPIS), dsp_read4(sc, SOF_DSP_REG_ADSPIC2),
+	    dsp_read4(sc, SOF_DSP_REG_ADSPIS2));
+	sbuf_printf(&sb, "\nHIPCTDR 0x%08x HIPCTDA 0x%08x HIPCTDD 0x%08x",
+	    dsp_read4(sc, SOF_CNL_REG_HIPCTDR), dsp_read4(sc, SOF_CNL_REG_HIPCTDA),
+	    dsp_read4(sc, SOF_CNL_REG_HIPCTDD));
+	sbuf_printf(&sb, "\nHIPCIDR 0x%08x HIPCIDA 0x%08x HIPCIDD 0x%08x "
+	    "HIPCCTL 0x%08x",
+	    dsp_read4(sc, SOF_CNL_REG_HIPCIDR), dsp_read4(sc, SOF_CNL_REG_HIPCIDA),
+	    dsp_read4(sc, SOF_CNL_REG_HIPCIDD), dsp_read4(sc, SOF_CNL_REG_HIPCCTL));
+	if (dsp_read4(sc, SOF_DSP_REG_ADSPCS) & SOF_DSP_ADSPCS_CPA(1))
+		sbuf_printf(&sb, "\nROM status 0x%08x ROM error 0x%08x",
+		    dsp_read4(sc, SOF_DSP_SRAM_ROM_STATUS),
+		    dsp_read4(sc, SOF_DSP_SRAM_ROM_ERROR));
+	SOF_UNLOCK(sc);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+static void
+sof_sysctl_init(struct sof_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid_list *kids;
+
+	ctx = device_get_sysctl_ctx(sc->dev);
+	kids = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "dsp_state",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_dsp_state, "A", "DSP core 0 power state");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "core0_power",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_core0_power, "I",
+	    "DSP core 0 power (1 = up, held in reset; 0 = down)");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "rom_init",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_rom_init, "I",
+	    "Write 1 to run the ROM handshake without an image; "
+	    "reads the last ROM status");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "regs",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_regs, "A", "Controller, DSP and IPC registers");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "debug", CTLFLAG_RW,
+	    &sc->debug, 0, "Debug logging level");
+	SYSCTL_ADD_U16(ctx, kids, OID_AUTO, "codec_mask", CTLFLAG_RD,
+	    &sc->codec_mask, 0, "HDA codecs present after reset (STATESTS)");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "intr", CTLFLAG_RD,
+	    &sc->cnt_intr, 0, "Interrupts claimed");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "intr_stray", CTLFLAG_RD,
+	    &sc->cnt_stray, 0, "Interrupts not for this device");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_ack", CTLFLAG_RD,
+	    &sc->cnt_ipc_ack, 0, "IPC replies from the DSP (HIPCIDA DONE)");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "ipc_rx", CTLFLAG_RD,
+	    &sc->cnt_ipc_rx, 0, "IPC messages from the DSP (HIPCTDR BUSY)");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "intr_sdw", CTLFLAG_RD,
+	    &sc->cnt_sdw, 0, "SoundWire interrupts");
+	SYSCTL_ADD_U64(ctx, kids, OID_AUTO, "intr_stream", CTLFLAG_RD,
+	    &sc->cnt_stream, 0, "Stream interrupts");
+	SYSCTL_ADD_U32(ctx, kids, OID_AUTO, "ipc_last_reply", CTLFLAG_RD,
+	    &sc->last_ida, 0, "Last HIPCIDA seen");
+	SYSCTL_ADD_U32(ctx, kids, OID_AUTO, "ipc_last_msg", CTLFLAG_RD,
+	    &sc->last_tdr, 0, "Last HIPCTDR seen");
+}
+
+static void
+sof_release(struct sof_softc *sc)
+{
+	device_t dev = sc->dev;
+
+	if (sc->irq_cookie != NULL) {
+		bus_teardown_intr(dev, sc->irq_res, sc->irq_cookie);
+		sc->irq_cookie = NULL;
+	}
+	if (sc->irq_res != NULL) {
+		bus_release_resource(dev, SYS_RES_IRQ, sc->irq_rid,
+		    sc->irq_res);
+		sc->irq_res = NULL;
+	}
+	if (sc->msi) {
+		pci_release_msi(dev);
+		sc->msi = false;
+	}
+	if (sc->dsp_res != NULL) {
+		bus_release_resource(dev, SYS_RES_MEMORY, sc->dsp_rid,
+		    sc->dsp_res);
+		sc->dsp_res = NULL;
+	}
+	if (sc->hda_res != NULL) {
+		bus_release_resource(dev, SYS_RES_MEMORY, sc->hda_rid,
+		    sc->hda_res);
+		sc->hda_res = NULL;
+	}
+}
+
+static int
+sof_attach(device_t dev)
+{
+	struct sof_softc *sc = device_get_softc(dev);
+	sbintime_t t0;
+	uint32_t cs_off, cs_on, cs_down, rom, v;
+	int count, error, up_us;
+
+	sc->dev = dev;
+	sc->chip = sof_find_chip(dev);
+	mtx_init(&sc->mtx, device_get_nameunit(dev), "sof", MTX_DEF);
+	mtx_init(&sc->intr_mtx, device_get_nameunit(dev), "sof intctl",
+	    MTX_SPIN);
+
+	pci_enable_busmaster(dev);
+	/* Clear TCSEL, as Linux does for some HDA codecs. */
+	v = pci_read_config(dev, SOF_PCI_TCSEL, 1);
+	pci_write_config(dev, SOF_PCI_TCSEL, v & ~SOF_PCI_TCSEL_MASK, 1);
+
+	sc->hda_rid = PCIR_BAR(0);
+	sc->hda_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY,
+	    &sc->hda_rid, RF_ACTIVE);
+	sc->dsp_rid = PCIR_BAR(4);
+	sc->dsp_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY,
+	    &sc->dsp_rid, RF_ACTIVE);
+	if (sc->hda_res == NULL || sc->dsp_res == NULL) {
+		device_printf(dev, "cannot map BAR%d\n",
+		    sc->hda_res == NULL ? 0 : 4);
+		error = ENXIO;
+		goto fail;
+	}
+	if (rman_get_size(sc->dsp_res) < SOF_DSP_MBOX_UPLINK_OFFSET + 0x1000) {
+		device_printf(dev, "BAR4 too small (%ju bytes)\n",
+		    (uintmax_t)rman_get_size(sc->dsp_res));
+		error = ENXIO;
+		goto fail;
+	}
+
+	sc->gcap = hda_read2(sc, HDAC_GCAP);
+	sc->nstreams = HDAC_GCAP_ISS(sc->gcap) + HDAC_GCAP_OSS(sc->gcap) +
+	    HDAC_GCAP_BSS(sc->gcap);
+	if (sc->nstreams > 30)
+		sc->nstreams = 30;
+
+	/* Nothing may interrupt before the handler is in place. */
+	hda_write4(sc, HDAC_INTCTL, 0);
+
+	count = 1;
+	if (pci_msi_count(dev) >= 1 && pci_alloc_msi(dev, &count) == 0) {
+		sc->msi = true;
+		sc->irq_rid = 1;
+	} else
+		sc->irq_rid = 0;
+	sc->irq_res = bus_alloc_resource_any(dev, SYS_RES_IRQ, &sc->irq_rid,
+	    RF_ACTIVE | (sc->msi ? 0 : RF_SHAREABLE));
+	if (sc->irq_res == NULL) {
+		device_printf(dev, "cannot allocate the interrupt\n");
+		error = ENXIO;
+		goto fail;
+	}
+	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_AV | INTR_MPSAFE,
+	    sof_intr_filter, sof_intr_thread, sc, &sc->irq_cookie);
+	if (error != 0) {
+		device_printf(dev, "cannot set up the interrupt: %d\n", error);
+		goto fail;
+	}
+
+	SOF_LOCK(sc);
+	error = sof_hda_init_chip(sc);
+	if (error != 0) {
+		SOF_UNLOCK(sc);
+		goto fail;
+	}
+	sof_hda_get_caps(sc);
+	if (sc->pp_off == 0) {
+		SOF_UNLOCK(sc);
+		device_printf(dev, "no processing pipe capability: the DSP "
+		    "is disabled\n");
+		error = ENXIO;
+		goto fail;
+	}
+	sof_hda_ppcap_enable(sc, true);
+	sof_hda_ppcap_int_enable(sc, true);
+
+	/* One power cycle of core 0, as a check; the core stays off. */
+	cs_off = dsp_read4(sc, SOF_DSP_REG_ADSPCS);
+	t0 = sbinuptime();
+	error = sof_dsp_core_power_up(sc, sc->chip->init_core_mask);
+	up_us = (int)((sbinuptime() - t0) / SBT_1US);
+	cs_on = dsp_read4(sc, SOF_DSP_REG_ADSPCS);
+	rom = error == 0 ? dsp_read4(sc, SOF_DSP_SRAM_ROM_STATUS) : 0;
+	if (error == 0)
+		error = sof_dsp_core_reset_power_down(sc,
+		    sc->chip->init_core_mask);
+	cs_down = dsp_read4(sc, SOF_DSP_REG_ADSPCS);
+	SOF_UNLOCK(sc);
+
+	device_printf(dev, "BAR0 %ju KB, BAR4 %ju KB, %s, GCAP 0x%04x "
+	    "(%d in, %d out, %d bidir), codecs 0x%x\n",
+	    (uintmax_t)rman_get_size(sc->hda_res) / 1024,
+	    (uintmax_t)rman_get_size(sc->dsp_res) / 1024,
+	    sc->msi ? "MSI" : "INTx", sc->gcap, HDAC_GCAP_ISS(sc->gcap),
+	    HDAC_GCAP_OSS(sc->gcap), HDAC_GCAP_BSS(sc->gcap), sc->codec_mask);
+	device_printf(dev, "capabilities: PP 0x%jx SPIB 0x%jx DRSM 0x%jx "
+	    "GTS 0x%jx ML 0x%jx\n", (uintmax_t)sc->pp_off,
+	    (uintmax_t)sc->spib_off, (uintmax_t)sc->drsm_off,
+	    (uintmax_t)sc->gts_off, (uintmax_t)sc->ml_off);
+	device_printf(dev, "core 0: ADSPCS 0x%08x, powered up in %d us "
+	    "(0x%08x, ROM status 0x%08x), down again (0x%08x)%s\n",
+	    cs_off, up_us, cs_on, rom, cs_down,
+	    error != 0 ? ": FAILED" : "");
+	if (error != 0)
+		goto fail;
+
+	sof_sysctl_init(sc);
+	return (0);
+
+fail:
+	if (sc->irq_cookie != NULL && sc->hda_res != NULL)
+		sof_intctl_update(sc, ~0u, 0);
+	sof_release(sc);
+	mtx_destroy(&sc->intr_mtx);
+	mtx_destroy(&sc->mtx);
+	return (error);
+}
+
+static int
+sof_detach(device_t dev)
+{
+	struct sof_softc *sc = device_get_softc(dev);
+
+	SOF_LOCK(sc);
+	sc->detaching = true;
+	sof_dsp_ipc_int_enable(sc, false);
+	dsp_write4(sc, SOF_DSP_REG_ADSPIC2, dsp_read4(sc, SOF_DSP_REG_ADSPIC2) &
+	    ~SOF_DSP_ADSPIC2_SNDW);
+	if (dsp_read4(sc, SOF_DSP_REG_ADSPCS) &
+	    SOF_DSP_ADSPCS_SPA(sc->chip->host_cores_mask))
+		sof_dsp_core_reset_power_down(sc, sc->chip->host_cores_mask);
+	sof_hda_ppcap_int_enable(sc, false);
+	sof_hda_ppcap_enable(sc, false);
+	sof_hda_stop_chip(sc);
+	SOF_UNLOCK(sc);
+
+	sof_release(sc);
+	mtx_destroy(&sc->intr_mtx);
+	mtx_destroy(&sc->mtx);
+	return (0);
+}
+
+static device_method_t sof_methods[] = {
+	DEVMETHOD(device_probe,		sof_probe),
+	DEVMETHOD(device_attach,	sof_attach),
+	DEVMETHOD(device_detach,	sof_detach),
+	DEVMETHOD_END
+};
+
+static driver_t sof_driver = {
+	"sof",
+	sof_methods,
+	sizeof(struct sof_softc),
+};
+
+DRIVER_MODULE(snd_sof, pci, sof_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, snd_sof, sof_pnp,
+    nitems(sof_pnp));
+MODULE_VERSION(snd_sof, 1);
