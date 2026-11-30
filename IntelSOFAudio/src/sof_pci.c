@@ -35,9 +35,14 @@
  * probes at low priority, so hdac keeps any controller it wants.
  *
  * Phase 1 scope: the controller is initialised and the DSP's processing
- * pipe enabled at attach; core 0 is powered up and down once as a check
- * and then left off. Firmware boot is T4.
+ * pipe enabled at attach; core 0 is powered up and down once as a check.
+ * Then a task boots the base firmware (T4) unless hw.sof.boot_fw=0; the
+ * image is hw.sof.fw_name, by default intel/sof/sof-adl.ri, which
+ * firmware(9) finds in the kext's Contents/Resources/firmware.
  */
+
+#define	SOF_FW_DEFAULT		"intel/sof/sof-adl.ri"
+#define	SOF_FW_READY_WAIT_MS	1000
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -48,6 +53,7 @@
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/time.h>
 
 #include <machine/bus.h>
@@ -366,6 +372,104 @@ sof_sysctl_rom_init(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+static const char *
+sof_fw_state_name(enum sof_fw_state st)
+{
+	switch (st) {
+	case SOF_FW_NONE:	return ("not booted");
+	case SOF_FW_BOOTING:	return ("booting");
+	case SOF_FW_ENTERED:	return ("FW_ENTERED, no fw_ready");
+	case SOF_FW_READY:	return ("fw_ready");
+	case SOF_FW_FAILED:	return ("failed");
+	}
+	return ("?");
+}
+
+/*
+ * Boot the firmware and wait briefly for fw_ready. The caller has set
+ * fw_state to SOF_FW_BOOTING, which makes detach refuse (EBUSY) until this
+ * returns: firmware(9) may wait for the kld lock, which kldunload holds.
+ */
+static void
+sof_boot(struct sof_softc *sc)
+{
+	sbintime_t end;
+	int error;
+
+	error = sof_boot_firmware(sc);
+	SOF_LOCK(sc);
+	if (error == 0) {
+		end = sbinuptime() + SOF_FW_READY_WAIT_MS * SBT_1MS;
+		while (sc->fw_state == SOF_FW_BOOTING &&
+		    sbinuptime() < end && !sc->detaching)
+			msleep_sbt(&sc->fw_state, &sc->mtx, 0, "sofready",
+			    10 * SBT_1MS, 0, 0);
+		if (sc->fw_state == SOF_FW_READY)
+			device_printf(sc->dev, "fw_ready (doorbell 0x%08x)\n",
+			    sc->fw_ready_msg & SOF_CNL_HIPCTDR_MSG_MASK);
+		else {
+			sc->fw_state = SOF_FW_ENTERED;
+			device_printf(sc->dev, "no fw_ready within %d ms\n",
+			    SOF_FW_READY_WAIT_MS);
+		}
+	} else
+		sc->fw_state = SOF_FW_FAILED;
+	sc->fw_error = error;
+	wakeup(&sc->fw_state);
+	SOF_UNLOCK(sc);
+}
+
+static void
+sof_boot_task(void *arg, int pending __unused)
+{
+	sof_boot((struct sof_softc *)arg);
+}
+
+static int
+sof_sysctl_fw_state(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	char buf[96];
+
+	SOF_LOCK(sc);
+	if (sc->fw_state == SOF_FW_FAILED)
+		snprintf(buf, sizeof(buf), "failed (error %d)", sc->fw_error);
+	else
+		strlcpy(buf, sof_fw_state_name(sc->fw_state), sizeof(buf));
+	SOF_UNLOCK(sc);
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
+/* Writing 1 powers core 0 down and boots the firmware again. */
+static int
+sof_sysctl_boot(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	int error, val;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	SOF_LOCK(sc);
+	if (sc->detaching || sc->fw_state == SOF_FW_BOOTING) {
+		SOF_UNLOCK(sc);
+		return (EBUSY);
+	}
+	sof_dsp_ipc_int_enable(sc, false);
+	error = sof_dsp_core_reset_power_down(sc, sc->chip->host_cores_mask);
+	if (error != 0) {
+		SOF_UNLOCK(sc);
+		return (error);
+	}
+	sc->fw_state = SOF_FW_BOOTING;
+	SOF_UNLOCK(sc);
+	sof_boot(sc);
+	return (sc->fw_error);
+}
+
 static int
 sof_sysctl_regs(SYSCTL_HANDLER_ARGS)
 {
@@ -432,6 +536,14 @@ sof_sysctl_init(struct sof_softc *sc)
 	    sof_sysctl_rom_init, "I",
 	    "Write 1 to run the ROM handshake without an image; "
 	    "reads the last ROM status");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "fw_state",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_fw_state, "A", "Firmware state");
+	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "boot",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_boot, "I", "Write 1 to boot the firmware again");
+	SYSCTL_ADD_STRING(ctx, kids, OID_AUTO, "fw_name", CTLFLAG_RD,
+	    sc->fw_name, 0, "Firmware image (hw.sof.fw_name)");
 	SYSCTL_ADD_PROC(ctx, kids, OID_AUTO, "regs",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    sof_sysctl_regs, "A", "Controller, DSP and IPC registers");
@@ -493,7 +605,7 @@ sof_attach(device_t dev)
 	struct sof_softc *sc = device_get_softc(dev);
 	sbintime_t t0;
 	uint32_t cs_off, cs_on, cs_down, rom, v;
-	int count, error, up_us;
+	int boot, count, error, up_us;
 
 	sc->dev = dev;
 	sc->chip = sof_find_chip(dev);
@@ -602,6 +714,16 @@ sof_attach(device_t dev)
 		goto fail;
 
 	sof_sysctl_init(sc);
+
+	boot = 1;
+	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
+	strlcpy(sc->fw_name, SOF_FW_DEFAULT, sizeof(sc->fw_name));
+	TUNABLE_STR_FETCH("hw.sof.fw_name", sc->fw_name, sizeof(sc->fw_name));
+	TASK_INIT(&sc->boot_task, 0, sof_boot_task, sc);
+	if (boot) {
+		sc->fw_state = SOF_FW_BOOTING;
+		taskqueue_enqueue(taskqueue_thread, &sc->boot_task);
+	}
 	return (0);
 
 fail:
@@ -619,7 +741,16 @@ sof_detach(device_t dev)
 	struct sof_softc *sc = device_get_softc(dev);
 
 	SOF_LOCK(sc);
+	if (sc->fw_state == SOF_FW_BOOTING) {
+		SOF_UNLOCK(sc);
+		device_printf(dev, "firmware boot in progress, try again\n");
+		return (EBUSY);
+	}
 	sc->detaching = true;
+	SOF_UNLOCK(sc);
+	taskqueue_drain(taskqueue_thread, &sc->boot_task);
+
+	SOF_LOCK(sc);
 	sof_dsp_ipc_int_enable(sc, false);
 	dsp_write4(sc, SOF_DSP_REG_ADSPIC2, dsp_read4(sc, SOF_DSP_REG_ADSPIC2) &
 	    ~SOF_DSP_ADSPIC2_SNDW);
@@ -651,6 +782,7 @@ static driver_t sof_driver = {
 };
 
 DRIVER_MODULE(snd_sof, pci, sof_driver, NULL, NULL);
+MODULE_DEPEND(snd_sof, firmware, 1, 1, 1);
 MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, snd_sof, sof_pnp,
     nitems(sof_pnp));
 MODULE_VERSION(snd_sof, 1);

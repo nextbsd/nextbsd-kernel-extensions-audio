@@ -144,6 +144,13 @@
 #define	SOF_FSR_STATE_INIT_DONE		0x1
 #define	SOF_FSR_STATE_FW_ENTERED	0x5
 
+/* IPC3 global message type of fw_ready, in the primary doorbell. */
+#define	SOF_IPC_GLB_TYPE_MASK		0xf0000000u
+#define	SOF_IPC_FW_READY		0x70000000u
+
+/* ROM init attempts before giving up. */
+#define	SOF_FW_BOOT_ATTEMPTS		3
+
 /* Timeouts and poll interval, from Linux. */
 #define	SOF_DSP_REG_POLL_INTERVAL_US	500
 #define	SOF_DSP_RESET_TIMEOUT_US	50000

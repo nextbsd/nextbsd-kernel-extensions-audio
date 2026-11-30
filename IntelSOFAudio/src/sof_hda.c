@@ -468,6 +468,13 @@ sof_dsp_ipc_irq(struct sof_softc *sc)
 			device_printf(sc->dev, "ipc: message 0x%08x ext "
 			    "0x%08x\n", tdr & SOF_CNL_HIPCTDR_MSG_MASK,
 			    tdd & SOF_CNL_HIPCTDD_MSG_MASK);
+		if ((tdr & SOF_CNL_HIPCTDR_MSG_MASK & SOF_IPC_GLB_TYPE_MASK) ==
+		    SOF_IPC_FW_READY &&
+		    sc->fw_state == SOF_FW_BOOTING) {
+			sc->fw_ready_msg = tdr;
+			sc->fw_state = SOF_FW_READY;
+			wakeup(&sc->fw_state);
+		}
 		dsp_write4(sc, SOF_CNL_REG_HIPCTDR, tdr | SOF_CNL_HIPCTDR_BUSY);
 		sof_dsp_update4(sc, SOF_CNL_REG_HIPCTDA, SOF_CNL_HIPCTDA_DONE,
 		    SOF_CNL_HIPCTDA_DONE);

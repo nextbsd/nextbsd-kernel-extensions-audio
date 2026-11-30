@@ -28,6 +28,8 @@
 #ifndef _SOF_VAR_H_
 #define _SOF_VAR_H_
 
+#include <sys/_task.h>
+
 /*
  * The softc of sof(4), the Intel audio DSP driver (E39). One instance per
  * HD Audio controller in DSP mode.
@@ -43,6 +45,14 @@ struct sof_chip {
 };
 
 typedef void sof_sdw_intr_t(void *);
+
+enum sof_fw_state {
+	SOF_FW_NONE,		/* not booted */
+	SOF_FW_BOOTING,		/* boot task running */
+	SOF_FW_ENTERED,		/* ROM handed over to the base firmware */
+	SOF_FW_READY,		/* fw_ready received (T5 parses it) */
+	SOF_FW_FAILED,
+};
 
 struct sof_softc {
 	device_t		 dev;
@@ -78,6 +88,14 @@ struct sof_softc {
 	int			 nstreams;	/* ISS + OSS + BSS */
 
 	uint32_t		 cores_on;	/* cores this driver powered up */
+
+	/* Firmware (T4). */
+	char			 fw_name[64];	/* firmware(9) image name */
+	size_t			 fw_size;
+	enum sof_fw_state	 fw_state;
+	int			 fw_error;
+	struct task		 boot_task;
+	uint32_t		 fw_ready_msg;
 	bool			 detaching;
 	int			 debug;
 
@@ -136,6 +154,10 @@ void	sof_dsp_ipc_irq(struct sof_softc *);
 int	sof_dsp_rom_init(struct sof_softc *, int, uint32_t *);
 const char *sof_fsr_state_name(uint32_t);
 const char *sof_fsr_module_name(uint32_t);
+
+/* sof_loader.c: firmware boot through the code-loader stream. */
+int	sof_boot_firmware(struct sof_softc *);
+const char *sof_rom_error_name(uint32_t);
 
 /* sof_pci.c */
 void	sof_intctl_update(struct sof_softc *, uint32_t, uint32_t);

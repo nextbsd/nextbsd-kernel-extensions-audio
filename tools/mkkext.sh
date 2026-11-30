@@ -1,18 +1,21 @@
 #!/bin/sh
 # mkkext.sh: wrap a built module in a .kext bundle for testing (E39).
 #
-#   mkkext.sh <kext-dir> <module.ko> <outdir> <kernel-abi-version>
+#   mkkext.sh <kext-dir> <module.ko> <outdir> <kernel-abi-version> [firmware-dir]
 #
 # Reads <kext-dir>/kext.env and writes <outdir>/<KEXT_NAME>.kext with an
 # Info.plist carrying the PCI personality (KEXT_PERSONALITIES, as an
 # IOPCIPrimaryMatch list), the kernel ABI version OSKext checks, and the
 # module file. A bundle like this loads with `kextload <bundle>` from any
-# directory. Packaging for the image (personalities from MODULE_PNP_INFO,
+# directory. A firmware directory, if given, is copied to
+# Contents/Resources/firmware, where firmware(9) looks for a loaded kext's
+# images (e.g. firmware-dir/intel/sof/sof-adl.ri). Packaging for the image (personalities from MODULE_PNP_INFO,
 # OSBundleLibraries, firmware) is T21's job.
 set -eu
 
-[ $# -eq 4 ] || { echo "usage: mkkext.sh <kext-dir> <module.ko> <outdir> <kernel-abi-version>" >&2; exit 1; }
-KDIR=$1; KO=$2; OUT=$3; ABI=$4
+[ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: mkkext.sh <kext-dir> <module.ko> <outdir> <kernel-abi-version> [firmware-dir]" >&2; exit 1; }
+KDIR=$1; KO=$2; OUT=$3; ABI=$4; FWDIR=${5:-}
+[ -z "$FWDIR" ] || [ -d "$FWDIR" ] || { echo "mkkext: no such directory: $FWDIR" >&2; exit 1; }
 
 [ -f "$KDIR/kext.env" ] || { echo "mkkext: no $KDIR/kext.env" >&2; exit 1; }
 [ -f "$KO" ] || { echo "mkkext: no such module: $KO" >&2; exit 1; }
@@ -28,6 +31,10 @@ mkdir -p "$BUNDLE/Contents/MacOS"
 cp "$KO" "$BUNDLE/Contents/MacOS/$KEXT_NAME"
 chmod 0555 "$BUNDLE/Contents/MacOS/$KEXT_NAME"
 MOD=$(basename "$KO" .ko)
+if [ -n "$FWDIR" ]; then
+	mkdir -p "$BUNDLE/Contents/Resources/firmware"
+	cp -RL "$FWDIR/." "$BUNDLE/Contents/Resources/firmware/"
+fi
 
 {
 	cat <<EOF
