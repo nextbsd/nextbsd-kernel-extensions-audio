@@ -33,3 +33,13 @@ Plan and design: [the wiki](https://github.com/nextbsd/nextbsd-kernel-extensions
 
 The SOF maintainers made the SOF drivers permissive on purpose, to allow ports
 like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofproject/discussions/9506)).
+
+## Layout
+
+- `common/`: decode code that the tools and the kernel share. It covers the
+  SoundWire `_ADR` layout and DisCo property names (`sdw_adr.h`), the Intel
+  link-mask rule (`sdw_intel_acpi.c`) and the NHLT decoder (`nhlt.c`).
+- `tools/sdwacpi/`: prints what the firmware says about SoundWire audio. That
+  is the SNDW `_DSD`, the link mask, the peripheral `_ADR`s, the NHLT
+  endpoints and the DMI/PCI identity, as text or JSON (E39 T1).
+- `tests/data/`: reference output from real machines.

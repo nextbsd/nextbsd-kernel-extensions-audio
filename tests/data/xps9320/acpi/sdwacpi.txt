@@ -1,0 +1,120 @@
+sdwacpi 1.0: SoundWire, _DSD and NHLT from ACPI (live)
+
+System
+  vendor    Dell Inc.
+  product   XPS 9320
+  SKU       0AF3
+  audio     pci0:0:31:3  8086:51c8  subsystem 1028:0af3  driver hdac0
+  class     0x0401 (prog-if 0x00): multimedia audio: DSP enabled (SOF/SoundWire/DMIC)
+
+SoundWire controller
+  device    \_SB_.PC00.HDAS.SNDW  _ADR 0x40000000
+  _INI      \_SB_.PC00.HDAS.SNDW._INI evaluated
+  mipi-sdw-sw-interface-revision                 0x00010000
+  mipi-sdw-master-count                          4
+  link mask 0x7  (links: 0 1 2)
+            declared links 0xf minus links whose intel-quirk-mask has BUS_DISABLE (bit 1)
+  peripherals on links 0x7  (links: 0 1 2)
+
+  link 0 (LNK0)
+    intel-quirk-mask                               0
+    intel-sdw-ip-clock                             38400000 (0x249f000)
+    intel-sdw-doais                                3
+    intel-sdw-dods                                 1
+    intel-autonomous-clock-stop                    0
+    mipi-sdw-clock-stop-mode0-supported            1
+    mipi-sdw-clock-stop-mode1-supported            1
+    mipi-sdw-clock-frequencies-supported           [4800000 (0x493e00)]
+    mipi-sdw-default-frame-rate                    48000 (0xbb80)
+    mipi-sdw-default-frame-row-size                50 (0x32)
+    mipi-sdw-default-frame-col-size                4
+    mipi-sdw-dynamic-frame-shape                   1
+    mipi-sdw-command-error-threshold               16 (0x10)
+
+  link 1 (LNK1)
+    intel-quirk-mask                               0
+    intel-sdw-ip-clock                             38400000 (0x249f000)
+    intel-sdw-doais                                3
+    intel-sdw-dods                                 1
+    intel-autonomous-clock-stop                    0
+    mipi-sdw-clock-stop-mode0-supported            1
+    mipi-sdw-clock-stop-mode1-supported            1
+    mipi-sdw-clock-frequencies-supported           [4800000 (0x493e00)]
+    mipi-sdw-default-frame-rate                    48000 (0xbb80)
+    mipi-sdw-default-frame-row-size                50 (0x32)
+    mipi-sdw-default-frame-col-size                4
+    mipi-sdw-dynamic-frame-shape                   1
+    mipi-sdw-command-error-threshold               16 (0x10)
+
+  link 2 (LNK2)
+    intel-quirk-mask                               0
+    intel-sdw-ip-clock                             38400000 (0x249f000)
+    intel-sdw-doais                                3
+    intel-sdw-dods                                 1
+    intel-autonomous-clock-stop                    0
+    mipi-sdw-clock-stop-mode0-supported            1
+    mipi-sdw-clock-stop-mode1-supported            1
+    mipi-sdw-clock-frequencies-supported           [4800000 (0x493e00)]
+    mipi-sdw-default-frame-rate                    48000 (0xbb80)
+    mipi-sdw-default-frame-row-size                50 (0x32)
+    mipi-sdw-default-frame-col-size                4
+    mipi-sdw-dynamic-frame-shape                   1
+    mipi-sdw-command-error-threshold               16 (0x10)
+
+  link 3 (LNK3)  [not enabled]
+    (intel-quirk-mask table default 0x0)
+    intel-quirk-mask                               2
+    intel-sdw-ip-clock                             38400000 (0x249f000)
+    intel-sdw-doais                                3
+    intel-sdw-dods                                 1
+    intel-autonomous-clock-stop                    0
+    mipi-sdw-clock-stop-mode0-supported            1
+    mipi-sdw-clock-stop-mode1-supported            1
+    mipi-sdw-clock-frequencies-supported           [4800000 (0x493e00)]
+    mipi-sdw-default-frame-rate                    48000 (0xbb80)
+    mipi-sdw-default-frame-row-size                50 (0x32)
+    mipi-sdw-default-frame-col-size                4
+    mipi-sdw-dynamic-frame-shape                   1
+    mipi-sdw-command-error-threshold               16 (0x10)
+
+SoundWire peripherals
+  SWD0  link 0  _ADR 0x000030025d071401
+        025d:0714  Realtek RT714  SoundWire 1.2 (version 3)  unique ID 0  class 0x01 (SDCA)
+        source ports 0x54 (DP2 DP4 DP6)  sink ports 0x0 (none)
+        endpoint 0 (EPD0): intel-endpoint-type 1, intel-endpoint-direction 0
+          wfx-0: 4 ch, 48000 Hz, 32-bit container, 24 valid bits, channel mask 0x33
+        endpoint 1: no intel-endpoint-descriptor-1 in the firmware
+  SWD1  link 1  _ADR 0x000131025d131601
+        025d:1316  Realtek RT1316  SoundWire 1.2 (version 3)  unique ID 1  class 0x01 (SDCA)
+        source ports 0x54 (DP2 DP4 DP6)  sink ports 0xa (DP1 DP3)
+        endpoint 0 (EPD0): intel-endpoint-type 1, intel-endpoint-direction 1
+          wfx-0: 2 ch, 48000 Hz, 32-bit container, 24 valid bits, channel mask 0x3
+        endpoint 1: no intel-endpoint-descriptor-1 in the firmware
+  SWD2  link 2  _ADR 0x000230025d131601
+        025d:1316  Realtek RT1316  SoundWire 1.2 (version 3)  unique ID 0  class 0x01 (SDCA)
+        source ports 0x54 (DP2 DP4 DP6)  sink ports 0xa (DP1 DP3)
+        endpoint 0 (EPD0): intel-endpoint-type 1, intel-endpoint-direction 1
+          wfx-0: 2 ch, 48000 Hz, 32-bit container, 24 valid bits, channel mask 0x3
+        endpoint 1: no intel-endpoint-descriptor-1 in the firmware
+
+NHLT
+  753 bytes, 2 endpoint(s)
+  endpoint 0: SSP (I2S), render, vendor 8086 device ae30 rev 0001 subsystem 0x00000001
+        instance 0  device type 0  virtual bus 2  device config 1 bytes
+        format 0: 1 ch, 8000 Hz, 16-bit container, 16 valid bits, channel mask 0x4, blob 84 bytes
+        format 1: 1 ch, 16000 Hz, 16-bit container, 16 valid bits, channel mask 0x4, blob 84 bytes
+        format 2: 2 ch, 48000 Hz, 16-bit container, 16 valid bits, channel mask 0x3, blob 100 bytes
+  endpoint 1: SSP (I2S), capture, vendor 8086 device ae30 rev 0001 subsystem 0x00000001
+        instance 0  device type 0  virtual bus 2  device config 1 bytes
+        format 0: 1 ch, 8000 Hz, 16-bit container, 16 valid bits, channel mask 0x4, blob 84 bytes
+        format 1: 1 ch, 16000 Hz, 16-bit container, 16 valid bits, channel mask 0x4, blob 84 bytes
+  OED config 4 bytes
+  DMIC capture endpoints: 0
+
+Summary
+  Dell Inc. XPS 9320 (SKU 0AF3), audio 8086:51c8 class 0x0401
+  SoundWire link mask 0x7, peripherals on links 0x7
+  link 0: 025d:0714 RT714 (unique ID 0)
+  link 1: 025d:1316 RT1316 (unique ID 1)
+  link 2: 025d:1316 RT1316 (unique ID 0)
+  NHLT: 2 endpoint(s), 0 DMIC endpoint(s); SSP (I2S) render ae30, SSP (I2S) capture ae30
