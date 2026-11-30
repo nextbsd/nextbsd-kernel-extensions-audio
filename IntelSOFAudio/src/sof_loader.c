@@ -12,9 +12,8 @@
  * hda_cl_trigger() and hda_cl_cleanup() in Linux
  * sound/soc/sof/intel/hda-loader.c), the stream programming it uses
  * (hda_dsp_stream_hw_params(), hda_dsp_stream_reset(),
- * hda_dsp_stream_spib_config() and the BDL setup in hda-stream.c), the
- * extended manifest check (sound/soc/sof/ipc3-loader.c) and the ROM error
- * codes (hda.h), all dual GPL-2.0-only OR BSD-3-Clause and used here under
+ * hda_dsp_stream_spib_config() and the BDL setup in hda-stream.c) and the
+ * ROM error codes (hda.h), all dual GPL-2.0-only OR BSD-3-Clause and used here under
  * BSD-3-Clause. Rewritten for firmware(9), busdma(9) and bus_space(9).
  *
  * Redistribution and use in source and binary forms, with or without
@@ -65,15 +64,6 @@
 #include "sof_regs.h"
 #include "sof_var.h"
 
-/* A DMA buffer: one physically contiguous segment. */
-struct sof_dma {
-	bus_dma_tag_t	 tag;
-	bus_dmamap_t	 map;
-	void		*vaddr;
-	bus_addr_t	 paddr;
-	bus_size_t	 size;
-};
-
 /* One BDL entry, as the controller reads it. */
 struct sof_bdle {
 	uint32_t	addr_l;
@@ -91,7 +81,7 @@ sof_dma_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 		*pa = segs[0].ds_addr;
 }
 
-static int
+int
 sof_dma_alloc(struct sof_softc *sc, struct sof_dma *d, bus_size_t size)
 {
 	bus_addr_t lowaddr;
@@ -124,7 +114,7 @@ sof_dma_alloc(struct sof_softc *sc, struct sof_dma *d, bus_size_t size)
 	return (0);
 }
 
-static void
+void
 sof_dma_free(struct sof_dma *d)
 {
 	if (d->tag == NULL)
@@ -200,13 +190,15 @@ sof_cl_stream_reset(struct sof_softc *sc, bus_size_t sd)
 }
 
 /*
- * Program output stream `index' with tag `tag' to play `len' bytes of
- * `buf' through the BDL in `bdl' (hda_dsp_stream_hw_params() and
- * hda_dsp_stream_spib_config() for the code loader).
+ * Program stream `index' with tag `tag' to move `len' bytes of `buf'
+ * through the BDL in `bdl' (hda_dsp_stream_hw_params(), and
+ * hda_dsp_stream_spib_config() when `spib' is set, as for the code
+ * loader). The stream is decoupled: the DSP's DMA drives it.
  */
-static int
-sof_cl_stream_setup(struct sof_softc *sc, int index, int tag,
-    struct sof_dma *buf, bus_size_t len, struct sof_dma *bdl)
+int
+sof_stream_prepare(struct sof_softc *sc, int index, int tag,
+    struct sof_dma *buf, bus_size_t len, struct sof_dma *bdl, uint16_t fmt,
+    bool spib)
 {
 	struct sof_bdle *e;
 	bus_size_t sd, off, chunk;
@@ -256,27 +248,55 @@ sof_cl_stream_setup(struct sof_softc *sc, int index, int tag,
 	sof_hda_update4(sc, sd + SD_CTL, SD_CTL_TAG_MASK,
 	    (uint32_t)tag << SD_CTL_TAG_SHIFT);
 	hda_write4(sc, sd + SD_CBL, (uint32_t)len);
-	hda_write2(sc, sd + SD_FMT, SOF_CL_STREAM_FORMAT);
+	hda_write2(sc, sd + SD_FMT, fmt);
 	hda_write2(sc, sd + SD_LVI, (uint16_t)(n - 1));
 	hda_write4(sc, sd + SD_BDLPL, (uint32_t)bdl->paddr);
 	hda_write4(sc, sd + SD_BDLPU, (uint32_t)((uint64_t)bdl->paddr >> 32));
 	sof_hda_update4(sc, sd + SD_CTL, SD_CTL_INT_MASK, SD_CTL_INT_MASK);
 
 	/* SPIB: the DMA may read exactly `len' bytes. */
-	sof_hda_update4(sc, sc->spib_off + SOF_SPIB_SPBFCCTL, 1u << index,
-	    1u << index);
-	hda_write4(sc, sc->spib_off + SOF_SPIB_SPIB(index), (uint32_t)len);
+	if (spib) {
+		sof_hda_update4(sc, sc->spib_off + SOF_SPIB_SPBFCCTL,
+		    1u << index, 1u << index);
+		hda_write4(sc, sc->spib_off + SOF_SPIB_SPIB(index),
+		    (uint32_t)len);
+	}
 	return (0);
 }
 
-static void
-sof_cl_stream_cleanup(struct sof_softc *sc, int index)
+/* hda_dsp_stream_trigger(START): the stream's interrupt and RUN. */
+void
+sof_stream_run(struct sof_softc *sc, int index)
+{
+	sof_intctl_update(sc, 1u << index, 1u << index);
+	sof_hda_update4(sc, SOF_HDA_SD_BASE + index * SOF_HDA_SD_SIZE + SD_CTL,
+	    SD_CTL_RUN | SD_CTL_INT_MASK, SD_CTL_RUN | SD_CTL_INT_MASK);
+}
+
+/* hda_dsp_stream_trigger(STOP). */
+int
+sof_stream_stop(struct sof_softc *sc, int index)
+{
+	int error;
+
+	error = sof_cl_stream_stop(sc,
+	    SOF_HDA_SD_BASE + index * SOF_HDA_SD_SIZE);
+	sof_intctl_update(sc, 1u << index, 0);
+	return (error);
+}
+
+/* Release a stream: SPIB off, BDL and control cleared. */
+void
+sof_stream_release(struct sof_softc *sc, int index, bool spib)
 {
 	bus_size_t sd;
 
 	sd = SOF_HDA_SD_BASE + index * SOF_HDA_SD_SIZE;
-	sof_hda_update4(sc, sc->spib_off + SOF_SPIB_SPBFCCTL, 1u << index, 0);
-	hda_write4(sc, sc->spib_off + SOF_SPIB_SPIB(index), 0);
+	if (spib) {
+		sof_hda_update4(sc, sc->spib_off + SOF_SPIB_SPBFCCTL,
+		    1u << index, 0);
+		hda_write4(sc, sc->spib_off + SOF_SPIB_SPIB(index), 0);
+	}
 	hda_write4(sc, sd + SD_BDLPL, 0);
 	hda_write4(sc, sd + SD_BDLPU, 0);
 	hda_write4(sc, sd + SD_CTL, 0);
@@ -308,26 +328,6 @@ sof_rom_error_name(uint32_t err)
 }
 
 /*
- * The extended manifest in front of an IPC3 image is metadata for the
- * host; the DSP gets what follows it (sof_ipc3_fw_parse_ext_man()).
- */
-#define	SOF_EXT_MAN_MAGIC	0x6e614d58	/* "XMan" */
-
-static size_t
-sof_fw_payload_offset(const uint8_t *data, size_t size)
-{
-	uint32_t magic, full;
-
-	if (size < 16)
-		return (0);
-	magic = le32dec(data);
-	full = le32dec(data + 4);
-	if (magic != SOF_EXT_MAN_MAGIC || full >= size)
-		return (0);
-	return (full);
-}
-
-/*
  * Boot the base firmware (hda_dsp_cl_boot_firmware(), cold boot, no IMR):
  * copy the image into a DMA buffer behind an output stream, run the ROM
  * handshake with that stream's tag, start the stream and wait for the ROM
@@ -343,7 +343,8 @@ sof_boot_firmware(struct sof_softc *sc)
 	const struct firmware *fw;
 	struct sof_dma buf, bdl;
 	sbintime_t t0;
-	size_t off, len;
+	ssize_t off;
+	size_t len;
 	uint32_t err, status;
 	int error, i, index, tag, ms;
 
@@ -356,7 +357,12 @@ sof_boot_firmware(struct sof_softc *sc)
 		    sc->fw_name);
 		return (ENOENT);
 	}
-	off = sof_fw_payload_offset(fw->data, fw->datasize);
+	/* The extended manifest is for the host; the DSP gets the rest. */
+	off = sof_fw_parse_ext_man(sc, fw->data, fw->datasize);
+	if (off < 0) {
+		firmware_put(fw, FIRMWARE_UNLOAD);
+		return (EFTYPE);
+	}
 	len = fw->datasize - off;
 	if (len < 2 * PAGE_SIZE || len > SOF_BDL_ENTRIES * PAGE_SIZE) {
 		device_printf(sc->dev, "%s: bad image size %zu\n",
@@ -386,7 +392,8 @@ sof_boot_firmware(struct sof_softc *sc)
 		error = ENXIO;
 		goto out_unlock;
 	}
-	error = sof_cl_stream_setup(sc, index, tag, &buf, len, &bdl);
+	error = sof_stream_prepare(sc, index, tag, &buf, len, &bdl,
+	    SOF_CL_STREAM_FORMAT, true);
 	if (error != 0)
 		goto out_cleanup;
 
@@ -432,7 +439,7 @@ sof_boot_firmware(struct sof_softc *sc)
 	}
 
 out_cleanup:
-	sof_cl_stream_cleanup(sc, index);
+	sof_stream_release(sc, index, true);
 out_unlock:
 	SOF_UNLOCK(sc);
 out_free:

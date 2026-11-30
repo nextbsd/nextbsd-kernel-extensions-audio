@@ -8,7 +8,8 @@
 .PATH: ${.CURDIR}/src
 
 KMOD=	snd_sof
-SRCS=	sof_pci.c sof_hda.c sof_loader.c
+SRCS=	sof_pci.c sof_hda.c sof_loader.c sof_ipc.c sof_debug.c \
+	sof_trace.c
 SRCS+=	device_if.h bus_if.h pci_if.h
 CFLAGS+= -I${.CURDIR}/src
 
