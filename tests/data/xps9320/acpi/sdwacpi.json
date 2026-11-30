@@ -1,0 +1,184 @@
+{
+  "tool": "sdwacpi", "version": "1.0",
+  "source": "live",
+  "system": {"vendor": "Dell Inc.", "product": "XPS 9320", "family": "XPS", "sku": "0AF3"},
+  "pci": {"selector": "pci0:0:31:3", "id": "8086:51c8", "subsystem": "1028:0af3", "class": "0x0401", "progif": "0x00", "dsp": true, "driver": "hdac0"},
+  "soundwire": {
+    "device": "\\_SB_.PC00.HDAS.SNDW", "adr": "0x40000000", "ini": "\\_SB_.PC00.HDAS.SNDW._INI evaluated", "ini_ok": true,
+    "master_count": 4, "master_count_table_default": 4, "declared_links": "0xf", "link_mask": "0x7", "peripheral_links": "0x7",
+    "controller_properties": {
+      "mipi-sdw-sw-interface-revision": 65536,
+      "mipi-sdw-master-count": 4
+    },
+    "links": [
+      {"link": 0, "object": "LNK0", "enabled": true, "quirk_mask": "0x0", "quirk_mask_table_default": "0x0",
+       "properties": {
+         "intel-quirk-mask": 0,
+         "intel-sdw-ip-clock": 38400000,
+         "intel-sdw-doais": 3,
+         "intel-sdw-dods": 1,
+         "intel-autonomous-clock-stop": 0,
+         "mipi-sdw-clock-stop-mode0-supported": 1,
+         "mipi-sdw-clock-stop-mode1-supported": 1,
+         "mipi-sdw-clock-frequencies-supported": [4800000],
+         "mipi-sdw-default-frame-rate": 48000,
+         "mipi-sdw-default-frame-row-size": 50,
+         "mipi-sdw-default-frame-col-size": 4,
+         "mipi-sdw-dynamic-frame-shape": 1,
+         "mipi-sdw-command-error-threshold": 16
+       }},
+      {"link": 1, "object": "LNK1", "enabled": true, "quirk_mask": "0x0", "quirk_mask_table_default": "0x0",
+       "properties": {
+         "intel-quirk-mask": 0,
+         "intel-sdw-ip-clock": 38400000,
+         "intel-sdw-doais": 3,
+         "intel-sdw-dods": 1,
+         "intel-autonomous-clock-stop": 0,
+         "mipi-sdw-clock-stop-mode0-supported": 1,
+         "mipi-sdw-clock-stop-mode1-supported": 1,
+         "mipi-sdw-clock-frequencies-supported": [4800000],
+         "mipi-sdw-default-frame-rate": 48000,
+         "mipi-sdw-default-frame-row-size": 50,
+         "mipi-sdw-default-frame-col-size": 4,
+         "mipi-sdw-dynamic-frame-shape": 1,
+         "mipi-sdw-command-error-threshold": 16
+       }},
+      {"link": 2, "object": "LNK2", "enabled": true, "quirk_mask": "0x0", "quirk_mask_table_default": "0x0",
+       "properties": {
+         "intel-quirk-mask": 0,
+         "intel-sdw-ip-clock": 38400000,
+         "intel-sdw-doais": 3,
+         "intel-sdw-dods": 1,
+         "intel-autonomous-clock-stop": 0,
+         "mipi-sdw-clock-stop-mode0-supported": 1,
+         "mipi-sdw-clock-stop-mode1-supported": 1,
+         "mipi-sdw-clock-frequencies-supported": [4800000],
+         "mipi-sdw-default-frame-rate": 48000,
+         "mipi-sdw-default-frame-row-size": 50,
+         "mipi-sdw-default-frame-col-size": 4,
+         "mipi-sdw-dynamic-frame-shape": 1,
+         "mipi-sdw-command-error-threshold": 16
+       }},
+      {"link": 3, "object": "LNK3", "enabled": false, "quirk_mask": "0x2", "quirk_mask_table_default": "0x0",
+       "properties": {
+         "intel-quirk-mask": 2,
+         "intel-sdw-ip-clock": 38400000,
+         "intel-sdw-doais": 3,
+         "intel-sdw-dods": 1,
+         "intel-autonomous-clock-stop": 0,
+         "mipi-sdw-clock-stop-mode0-supported": 1,
+         "mipi-sdw-clock-stop-mode1-supported": 1,
+         "mipi-sdw-clock-frequencies-supported": [4800000],
+         "mipi-sdw-default-frame-rate": 48000,
+         "mipi-sdw-default-frame-row-size": 50,
+         "mipi-sdw-default-frame-col-size": 4,
+         "mipi-sdw-dynamic-frame-shape": 1,
+         "mipi-sdw-command-error-threshold": 16
+       }}
+    ]
+  },
+  "peripherals": [
+    {"device": "\\_SB_.PC00.HDAS.SNDW.SWD0", "adr": "0x000030025d071401", "link": 0, "version": 3, "unique_id": 0, "mfg_id": "0x025d", "part_id": "0x0714", "class_id": "0x01", "id": "025d:0714", "vendor": "Realtek", "part": "RT714",
+     "properties": {
+       "intel-endpoints-num": 2,
+       "mipi-sdw-sw-interface-revision": 65536,
+       "mipi-sdw-wake-up-unavailable": 0,
+       "mipi-sdw-test-mode-supported": 1,
+       "mipi-sdw-clock-stop-mode1-supported": 1,
+       "mipi-sdw-simplified-clockstopprepare-sm-supported": 1,
+       "mipi-sdw-clockstopprepare-hard-reset-behavior": 0,
+       "mipi-sdw-highPHY-capable": 0,
+       "mipi-sdw-paging-support": 0,
+       "mipi-sdw-bank-delay-support": 0,
+       "mipi-sdw-port15-read-behavior": 1,
+       "mipi-sdw-master-count": 4,
+       "mipi-sdw-source-port-list": 84,
+       "mipi-sdw-sink-port-list": 0
+     },
+     "endpoints": [
+       {"index": 0, "object": "EPD0", "properties": {
+         "intel-endpoint-type": 1,
+         "intel-endpoint-group-id": "00000000000000000000000000000000",
+         "intel-endpoint-group-mask": 0,
+         "intel-endpoint-group-position": 0,
+         "intel-endpoint-direction": 0,
+         "intel-endpoint-pin-descr": "EPN0"
+       },
+        "formats": [{"name": "wfx-0", "channels": 4, "rate": 48000, "bits": 32, "valid_bits": 24, "channel_mask": "0x33"}]},
+       {"index": 1, "object": "", "properties": {},
+        "formats": []}
+     ]},
+    {"device": "\\_SB_.PC00.HDAS.SNDW.SWD1", "adr": "0x000131025d131601", "link": 1, "version": 3, "unique_id": 1, "mfg_id": "0x025d", "part_id": "0x1316", "class_id": "0x01", "id": "025d:1316", "vendor": "Realtek", "part": "RT1316",
+     "properties": {
+       "intel-endpoints-num": 2,
+       "mipi-sdw-sw-interface-revision": 65536,
+       "mipi-sdw-wake-up-unavailable": 0,
+       "mipi-sdw-test-mode-supported": 1,
+       "mipi-sdw-clock-stop-mode1-supported": 1,
+       "mipi-sdw-simplified-clockstopprepare-sm-supported": 1,
+       "mipi-sdw-clockstopprepare-hard-reset-behavior": 0,
+       "mipi-sdw-highPHY-capable": 0,
+       "mipi-sdw-paging-support": 0,
+       "mipi-sdw-bank-delay-support": 0,
+       "mipi-sdw-port15-read-behavior": 1,
+       "mipi-sdw-master-count": 4,
+       "mipi-sdw-source-port-list": 84,
+       "mipi-sdw-sink-port-list": 10
+     },
+     "endpoints": [
+       {"index": 0, "object": "EPD0", "properties": {
+         "intel-endpoint-type": 1,
+         "intel-endpoint-group-id": "00000000000000000000000000000000",
+         "intel-endpoint-group-mask": 0,
+         "intel-endpoint-group-position": 0,
+         "intel-endpoint-direction": 1,
+         "intel-endpoint-pin-descr": "EPN0"
+       },
+        "formats": [{"name": "wfx-0", "channels": 2, "rate": 48000, "bits": 32, "valid_bits": 24, "channel_mask": "0x3"}]},
+       {"index": 1, "object": "", "properties": {},
+        "formats": []}
+     ]},
+    {"device": "\\_SB_.PC00.HDAS.SNDW.SWD2", "adr": "0x000230025d131601", "link": 2, "version": 3, "unique_id": 0, "mfg_id": "0x025d", "part_id": "0x1316", "class_id": "0x01", "id": "025d:1316", "vendor": "Realtek", "part": "RT1316",
+     "properties": {
+       "intel-endpoints-num": 2,
+       "mipi-sdw-sw-interface-revision": 65536,
+       "mipi-sdw-wake-up-unavailable": 0,
+       "mipi-sdw-test-mode-supported": 1,
+       "mipi-sdw-clock-stop-mode1-supported": 1,
+       "mipi-sdw-simplified-clockstopprepare-sm-supported": 1,
+       "mipi-sdw-clockstopprepare-hard-reset-behavior": 0,
+       "mipi-sdw-highPHY-capable": 0,
+       "mipi-sdw-paging-support": 0,
+       "mipi-sdw-bank-delay-support": 0,
+       "mipi-sdw-port15-read-behavior": 1,
+       "mipi-sdw-master-count": 4,
+       "mipi-sdw-source-port-list": 84,
+       "mipi-sdw-sink-port-list": 10
+     },
+     "endpoints": [
+       {"index": 0, "object": "EPD0", "properties": {
+         "intel-endpoint-type": 1,
+         "intel-endpoint-group-id": "00000000000000000000000000000000",
+         "intel-endpoint-group-mask": 0,
+         "intel-endpoint-group-position": 0,
+         "intel-endpoint-direction": 1,
+         "intel-endpoint-pin-descr": "EPN0"
+       },
+        "formats": [{"name": "wfx-0", "channels": 2, "rate": 48000, "bits": 32, "valid_bits": 24, "channel_mask": "0x3"}]},
+       {"index": 1, "object": "", "properties": {},
+        "formats": []}
+     ]}
+  ],
+  "nhlt": {"length": 753, "endpoint_count": 2, "truncated": false, "dmic_endpoints": 0, "dmic_microphones": -1, "oed_size": 4,
+    "endpoints": [
+      {"index": 0, "link_type": 3, "link": "SSP (I2S)", "direction": "render", "vendor_id": "0x8086", "device_id": "0xae30", "revision_id": "0x0001", "subsystem_id": "0x00000001", "instance_id": 0, "device_type": 0, "virtual_bus_id": 2, "device_config_size": 1, "mic_count": -1, "max_channels": 2,
+       "formats": [
+         {"channels": 1, "rate": 8000, "bits": 16, "valid_bits": 16, "channel_mask": "0x4", "blob_size": 84},
+         {"channels": 1, "rate": 16000, "bits": 16, "valid_bits": 16, "channel_mask": "0x4", "blob_size": 84},
+         {"channels": 2, "rate": 48000, "bits": 16, "valid_bits": 16, "channel_mask": "0x3", "blob_size": 100}]},
+      {"index": 1, "link_type": 3, "link": "SSP (I2S)", "direction": "capture", "vendor_id": "0x8086", "device_id": "0xae30", "revision_id": "0x0001", "subsystem_id": "0x00000001", "instance_id": 0, "device_type": 0, "virtual_bus_id": 2, "device_config_size": 1, "mic_count": -1, "max_channels": 1,
+       "formats": [
+         {"channels": 1, "rate": 8000, "bits": 16, "valid_bits": 16, "channel_mask": "0x4", "blob_size": 84},
+         {"channels": 1, "rate": 16000, "bits": 16, "valid_bits": 16, "channel_mask": "0x4", "blob_size": 84}]}
+    ]}
+}
