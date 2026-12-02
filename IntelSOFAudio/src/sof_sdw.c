@@ -63,7 +63,7 @@
  */
 const struct sof_sdw_dai sof_sdw_dais[] = {
 	{ "speaker", SDW_DATA_DIR_TX, 0x6, 2, 0x025d, 0x1316, 1, 2 },
-	{ "mic", SDW_DATA_DIR_RX, 0x1, 2, 0x025d, 0x0714, 4, 2 },
+	{ "mic", SDW_DATA_DIR_RX, 0x1, 2, 0x025d, 0x0714, 6, 2 },
 };
 const int sof_sdw_ndais = nitems(sof_sdw_dais);
 
