@@ -8,6 +8,8 @@ on:
       - '*/kext.env'
       - '*/Makefile'
       - '*/src/**'
+      - 'common/**'
+      - 'tests/**'
   pull_request:
     paths:
       - '.github/workflows/build.yml'
@@ -15,6 +17,8 @@ on:
       - '*/kext.env'
       - '*/Makefile'
       - '*/src/**'
+      - 'common/**'
+      - 'tests/**'
   workflow_dispatch:
 
 concurrency:
@@ -37,6 +41,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: nbka
+
+      - name: Unit tests
+        run: |
+          cc -Wall -Werror -I nbka/common -o /tmp/sdca_test nbka/tests/sdca/sdca_test.c
+          /tmp/sdca_test
 
       - name: Kernel SDK
         env:

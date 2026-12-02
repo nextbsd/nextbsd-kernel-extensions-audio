@@ -38,11 +38,16 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
 
 - `common/`: decode code that the tools and the kernel share. It covers the
   SoundWire `_ADR` layout and DisCo property names (`sdw_adr.h`), the Intel
-  link-mask rule (`sdw_intel_acpi.c`) and the NHLT decoder (`nhlt.c`).
+  link-mask rule (`sdw_intel_acpi.c`), SDCA control addresses (`sdw_sdca.h`)
+  and the NHLT decoder (`nhlt.c`).
 - `tools/sdwacpi/`: prints what the firmware says about SoundWire audio. That
   is the SNDW `_DSD`, the link mask, the peripheral `_ADR`s, the NHLT
   endpoints and the DMI/PCI identity, as text or JSON (E39 T1).
-- `IntelSOFAudio/`: `sof(4)`, the audio DSP driver (E39 T3–T7, T19).
+- `IntelSOFAudio/`: `sof(4)`, the audio DSP driver (E39 T3–T7, T19), and the
+  SoundWire bus (T8–T10): the bus core (`sdw_bus.c`), DisCo from ACPI
+  (`sdw_acpi.c`), the Intel/Cadence master (`sdw_intel.c`, `sdw_cdns.c`), one
+  `intelsdwN` device per link with an `sdwM` device per peripheral, and a
+  regmap with SoundWire paging, MBQ and SDCA addressing (`sdw_regmap.c`).
 - `tools/tplg2c.py`, `tools/gen-tplg.sh`: turn the pinned SOF topology
   (`.tplg`) into the static C tables `sof(4)` replays after `fw_ready`
   (`IntelSOFAudio/src/sof_tplg_*.c`, E39 T6). There is no topology parser in
@@ -51,4 +56,5 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
 - `tools/tonecheck/`: fits a sine tone to a raw S32_LE recording and prints
   the correlation; used with `dev.sof.N.pcm_test` and `dev.sof.N.pcm_capture`
   (E39 T7).
+- `tests/sdca/`: unit test of the SDCA address encoding (run by CI).
 - `tests/data/`: reference output from real machines.

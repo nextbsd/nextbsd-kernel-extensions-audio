@@ -209,6 +209,15 @@ struct sof_softc {
 	sof_sdw_intr_t		*sdw_intr;
 	void			*sdw_arg;
 
+	/* SoundWire (T8, T9): the links, as intelsdwN children. */
+	struct intelsdw_softc	*sdw_links[4];	/* under mtx */
+	struct sx		 sdw_shim_lock;	/* the shared shim */
+	uint32_t		 sdw_shim_mask;	/* links powered up */
+	uint32_t		 sdw_link_mask;	/* links to bring up */
+	uint32_t		 sdw_declared;	/* links ACPI declares */
+	int			 sdw_enable;	/* hw.sof.sdw */
+	char			 sdw_cycle_result[160];
+
 	/* Counters, exported read-only. */
 	uint64_t		 cnt_intr;	/* filter claimed (GIS set) */
 	uint64_t		 cnt_stray;	/* filter saw nothing */
@@ -363,6 +372,13 @@ int	sof_pcm_start(struct sof_softc *, int);
 int	sof_pcm_stop(struct sof_softc *, int);
 int	sof_pcm_pause(struct sof_softc *, int, bool);
 int	sof_pcm_close(struct sof_softc *, int);
+
+/* sof_sdw.c: the SoundWire links of the controller. */
+struct intelsdw_softc;
+void	sof_sdw_attach(struct sof_softc *);
+void	sof_sdw_start(struct sof_softc *);
+void	sof_sdw_stop(struct sof_softc *);
+int	sof_sdw_detach(struct sof_softc *);
 
 /* sof_pci.c */
 void	sof_intctl_update(struct sof_softc *, uint32_t, uint32_t);
