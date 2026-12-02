@@ -29,6 +29,8 @@
 #define _SOF_VAR_H_
 
 #include <sys/_task.h>
+#include <sys/_lock.h>
+#include <sys/_sx.h>
 #include <sys/sysctl.h>
 
 #include "sof_ipc3.h"
@@ -197,6 +199,16 @@ struct sof_softc {
 	uint64_t		 dtrace_lost;
 	uint32_t		 dtrace_overflow;	/* DSP-side, last report */
 	bool			 dtrace_open;
+
+	/*
+	 * Static topology (T6). pcm_sx serialises topology and stream
+	 * operations, which sleep in sof_ipc_tx().
+	 */
+	struct sx		 pcm_sx;
+	const struct sof_tplg	*tplg;
+	uint32_t		 tplg_up;	/* bit per PCM set up in the DSP */
+	uint32_t		 fw_cores;	/* PM_CORE_ENABLE mask in force */
+	int			 tplg_autoload;
 	uint64_t		 cnt_cldma;
 	uint64_t		 cnt_sdw;
 	uint64_t		 cnt_stream;
@@ -266,6 +278,7 @@ void	sof_ipc_drain(struct sof_softc *);
 
 /* sof_debug.c: IPC logging, DSP panics, the firmware trace. */
 const char *sof_ipc_glb_name(uint32_t);
+const char *sof_ipc_cmd_name(uint32_t, char *, size_t);
 const char *sof_panic_name(uint32_t);
 void	sof_ipc_log_tx(struct sof_softc *, const void *, size_t);
 void	sof_ipc_log_rx(struct sof_softc *, uint32_t, uint32_t);
@@ -280,6 +293,18 @@ void	sof_trace_start(struct sof_softc *);
 void	sof_trace_stop(struct sof_softc *);
 void	sof_trace_free(struct sof_softc *);
 void	sof_trace_rx(struct sof_softc *, const struct sof_ipc_cmd_hdr *);
+
+/* sof_tplg.c: the static topologies (T6). */
+struct sof_tplg;
+const struct sof_tplg *sof_tplg_find(const char *);
+void	sof_tplg_attach(struct sof_softc *);
+void	sof_tplg_detach(struct sof_softc *);
+void	sof_tplg_reset(struct sof_softc *);
+void	sof_tplg_boot(struct sof_softc *);
+int	sof_tplg_pcm_setup(struct sof_softc *, uint32_t);
+int	sof_tplg_pcm_free(struct sof_softc *, uint32_t);
+int	sof_tplg_setup_all(struct sof_softc *);
+int	sof_tplg_free_all(struct sof_softc *);
 
 /* sof_pci.c */
 void	sof_intctl_update(struct sof_softc *, uint32_t, uint32_t);

@@ -42,4 +42,10 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
 - `tools/sdwacpi/`: prints what the firmware says about SoundWire audio. That
   is the SNDW `_DSD`, the link mask, the peripheral `_ADR`s, the NHLT
   endpoints and the DMI/PCI identity, as text or JSON (E39 T1).
+- `IntelSOFAudio/`: `sof(4)`, the audio DSP driver (E39 T3–T7, T19).
+- `tools/tplg2c.py`, `tools/gen-tplg.sh`: turn the pinned SOF topology
+  (`.tplg`) into the static C tables `sof(4)` replays after `fw_ready`
+  (`IntelSOFAudio/src/sof_tplg_*.c`, E39 T6). There is no topology parser in
+  the kernel. The `.tplg` is read with `tplgtool2.py` from
+  thesofproject/sof-test (BSD-3-Clause), which is not copied here.
 - `tests/data/`: reference output from real machines.

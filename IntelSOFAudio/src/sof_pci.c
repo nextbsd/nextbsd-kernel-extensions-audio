@@ -399,6 +399,8 @@ sof_boot(struct sof_softc *sc)
 	sbintime_t t0, end;
 	int error, ms;
 
+	/* Whatever the old firmware held is gone. */
+	sof_tplg_reset(sc);
 	error = sof_boot_firmware(sc);
 	SOF_LOCK(sc);
 	if (error == 0) {
@@ -434,8 +436,10 @@ sof_boot(struct sof_softc *sc)
 	sc->fw_error = error;
 	wakeup(&sc->fw_state);
 	SOF_UNLOCK(sc);
-	if (error == 0 && sc->fw_state == SOF_FW_READY)
+	if (error == 0 && sc->fw_state == SOF_FW_READY) {
 		sof_trace_start(sc);
+		sof_tplg_boot(sc);
+	}
 }
 
 /*
@@ -1058,6 +1062,7 @@ sof_attach(device_t dev)
 
 	sof_sysctl_init(sc);
 	(void)sof_trace_attach(sc);
+	sof_tplg_attach(sc);
 
 	boot = 1;
 	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
@@ -1116,6 +1121,7 @@ sof_detach(device_t dev)
 
 	/* The DSP is down: nothing writes into the trace buffer any more. */
 	sof_trace_free(sc);
+	sof_tplg_detach(sc);
 	sof_release(sc);
 	mtx_destroy(&sc->intr_mtx);
 	mtx_destroy(&sc->mtx);
