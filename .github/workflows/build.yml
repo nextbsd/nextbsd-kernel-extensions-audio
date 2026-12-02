@@ -1,5 +1,11 @@
 name: Build audio kexts
 on:
+  # A chain run: nextbsd-kernel sends kernel-updated to the kext repos after
+  # it publishes a new kernel SDK, so the kexts are rebuilt for that kernel
+  # (nextbsd-pkg refuses kexts built for another). A manual run on main does
+  # the same.
+  repository_dispatch:
+    types: [kernel-updated]
   push:
     branches: [main]
     paths:
@@ -56,6 +62,7 @@ jobs:
       - name: Kernel SDK
         env:
           GH_TOKEN: ${{ github.token }}
+          DISPATCHED_SHA: ${{ github.event.client_payload.sha }}
         run: nbka/tools/fetch-kernel-sdk.sh amd64
 
       - name: Host build tools
@@ -170,8 +177,8 @@ jobs:
   publish:
     name: publish continuous
     needs: kexts
-    # Never on pull requests: only main pushes and manual runs on main refresh
-    # `continuous`.
+    # Never on pull requests: only main pushes, kernel-updated dispatches and
+    # manual runs on main refresh `continuous`.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
