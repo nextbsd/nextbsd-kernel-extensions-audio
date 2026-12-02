@@ -82,6 +82,12 @@ struct sof_mach_stream {
 	bool			 running;
 };
 
+size_t
+sof_mach_stream_size(void)
+{
+	return (sizeof(struct sof_mach_stream));
+}
+
 /* The speaker stream of the test hook, and its result. */
 static struct sof_mach_stream sof_spk_test_ms;
 
@@ -452,6 +458,9 @@ sof_mach_attach(struct sof_softc *sc)
 	struct sysctl_oid_list *kids;
 
 	kids = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+	/* pcm(4) on the speaker link (T14, sof_sound.c). */
+	(void)device_add_child(sc->dev, "pcm", DEVICE_UNIT_ANY);
+	bus_attach_children(sc->dev);
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx, kids, OID_AUTO, "spk_test",
 	    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    sof_sysctl_spk_test, "A",

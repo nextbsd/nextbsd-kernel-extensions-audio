@@ -105,6 +105,10 @@ struct sof_pcm {
 	uint32_t		 xruns;
 	uint32_t		 starts;
 	uint32_t		 ipc_errors;
+	bool			 ext_buf;	/* buf belongs to sound(4) */
+	/* Called from the interrupt thread after each position message. */
+	void			(*period_cb)(void *);
+	void			*period_arg;
 };
 
 struct sof_softc {
@@ -265,6 +269,7 @@ struct sof_softc {
 	uint8_t			*pcm_snap;	/* the last tone test's capture */
 	size_t			 pcm_snap_len;
 	char			 pcm_test_result[512];
+	struct sof_dma		*pcm_ext_buf;	/* for the next sof_pcm_open() */
 	uint64_t		 cnt_posn_stray;
 	uint64_t		 cnt_cldma;
 	uint64_t		 cnt_sdw;
@@ -401,6 +406,8 @@ int	sof_mach_start(struct sof_softc *, struct sof_mach_stream *);
 int	sof_mach_stop(struct sof_softc *, struct sof_mach_stream *);
 int	sof_mach_close(struct sof_softc *, struct sof_mach_stream *);
 void	sof_mach_attach(struct sof_softc *);
+size_t	sof_mach_stream_size(void);
+uint32_t sof_pcm_dpib(struct sof_softc *, int);
 extern const int sof_sdw_ndais;
 int	sof_sdw_stream_open(struct sof_softc *, const struct sof_sdw_dai *,
 	    struct sdw_stream *, int[4]);
