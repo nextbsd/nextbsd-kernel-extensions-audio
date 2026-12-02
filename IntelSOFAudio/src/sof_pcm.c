@@ -162,7 +162,9 @@ static void
 sof_pcm_free_dma(struct sof_pcm *p)
 {
 	sof_dma_free(&p->bdl);
-	sof_dma_free(&p->buf);
+	if (!p->ext_buf)
+		sof_dma_free(&p->buf);
+	memset(&p->buf, 0, sizeof(p->buf));
 }
 
 /*
@@ -218,7 +220,13 @@ sof_pcm_open(struct sof_softc *sc, int slot, uint32_t tidx,
 	}
 	p->tag = 2 + slot;
 
-	error = sof_dma_alloc(sc, &p->buf, bufsize);
+	if (sc->pcm_ext_buf != NULL) {
+		/* A buffer someone else owns (sound(4)'s), contiguous. */
+		p->buf = *sc->pcm_ext_buf;
+		p->ext_buf = true;
+		error = 0;
+	} else
+		error = sof_dma_alloc(sc, &p->buf, bufsize);
 	if (error == 0)
 		error = sof_dma_alloc(sc, &p->bdl, PAGE_SIZE);
 	if (error != 0) {
@@ -479,6 +487,8 @@ sof_pcm_rx(struct sof_softc *sc, const struct sof_ipc_cmd_hdr *hdr)
 	}
 	p->t_last = sbinuptime();
 	p->posn_last = (uint32_t)posn.host_posn;
+	if (p->period_cb != NULL)
+		p->period_cb(p->period_arg);
 	p->nposn++;
 	if (sc->debug >= 3)
 		device_printf(sc->dev, "pcm %s comp %u: host %ju dai %ju\n",
@@ -562,6 +572,19 @@ sof_pcm_dpib_sample(struct sof_softc *sc, struct sof_pcm *p, bool first)
 		    p->bufsize - p->dpib_last + d;
 	p->dpib_last = d;
 	p->dpib_t1 = sbinuptime();
+}
+
+/* Where the host DMA of `slot' is in its buffer (DPIB), lock-free. */
+uint32_t
+sof_pcm_dpib(struct sof_softc *sc, int slot)
+{
+	struct sof_pcm *p = &sc->pcm[slot];
+	uint32_t d;
+
+	if (!p->prepared)
+		return (0);
+	d = hda_read4(sc, SOF_HDA_DPIB(p->index));
+	return (d < p->bufsize ? d : 0);
 }
 
 /* The PCM index of the topology with this id and direction. */

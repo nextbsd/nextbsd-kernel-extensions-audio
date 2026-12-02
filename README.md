@@ -56,5 +56,7 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
 - `tools/tonecheck/`: fits a sine tone to a raw S32_LE recording and prints
   the correlation; used with `dev.sof.N.pcm_test` and `dev.sof.N.pcm_capture`
   (E39 T7).
+- `tools/ossplay/`: plays raw S16_LE through an OSS device at a set rate
+  (NextBSD has no audio player in base; E39 T14 tests).
 - `tests/sdca/`: unit test of the SDCA address encoding (run by CI).
 - `tests/data/`: reference output from real machines.
