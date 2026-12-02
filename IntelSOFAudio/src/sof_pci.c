@@ -443,6 +443,7 @@ sof_boot(struct sof_softc *sc)
 	if (error == 0 && sc->fw_state == SOF_FW_READY) {
 		sof_trace_start(sc);
 		sof_tplg_boot(sc);
+		sof_sdw_start(sc);
 	}
 }
 
@@ -455,6 +456,8 @@ sof_boot_task(void *arg, int pending __unused)
 {
 	struct sof_softc *sc = arg;
 
+	if (sc->boot_reset)
+		sof_sdw_stop(sc);
 	SOF_LOCK(sc);
 	if (sc->boot_reset) {
 		sc->boot_reset = false;
@@ -495,6 +498,9 @@ sof_sysctl_boot(SYSCTL_HANDLER_ARGS)
 		return (error);
 	if (val != 1)
 		return (EINVAL);
+	if (sc->detaching || sc->fw_state == SOF_FW_BOOTING)
+		return (EBUSY);
+	sof_sdw_stop(sc);
 	SOF_LOCK(sc);
 	if (sc->detaching || sc->fw_state == SOF_FW_BOOTING ||
 	    sc->ipc_tx_busy) {
@@ -1068,6 +1074,7 @@ sof_attach(device_t dev)
 	(void)sof_trace_attach(sc);
 	sof_tplg_attach(sc);
 	sof_pcm_attach(sc);
+	sof_sdw_attach(sc);
 
 	boot = 1;
 	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
@@ -1110,6 +1117,7 @@ sof_detach(device_t dev)
 	sysctl_ctx_free(&sc->sysctl_ctx);
 	sof_trace_detach(sc);
 	taskqueue_drain(taskqueue_thread, &sc->boot_task);
+	(void)sof_sdw_detach(sc);
 	sof_pcm_detach(sc);
 
 	SOF_LOCK(sc);
