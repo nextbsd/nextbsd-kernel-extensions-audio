@@ -478,6 +478,135 @@ cdns_xfer_msg(struct sdw_bus *bus, struct sdw_msg *msg)
 	    msg->len % CDNS_MCP_CMD_LEN));
 }
 
+/*
+ * cdns_xfer_msg_defer(): put one command in the FIFO and return; the
+ * SYNCGO that follows releases it, and cdns_xfer_defer_wait() collects
+ * the response. The caller holds the bus's msg_lock throughout.
+ */
+int
+cdns_xfer_msg_defer(struct sdw_bus *bus, struct sdw_msg *msg)
+{
+	struct intelsdw_softc *sc = bus_to_cdns(bus);
+	uint32_t data;
+
+	if (msg->len != 1 || msg->page)
+		return (EINVAL);
+	mtx_lock(&sc->mtx);
+	if (sc->msg_count != 1) {
+		cdns_writel(sc, CDNS_MCP_FIFOLEVEL, 1);
+		sc->msg_count = 1;
+	}
+	sc->defer_seq = sc->rx_seq;
+	data = (uint32_t)msg->dev_num << CDNS_MCP_CMD_DEV_ADDR_SHIFT |
+	    (uint32_t)(msg->flags == SDW_MSG_FLAG_READ ? CDNS_MCP_CMD_READ :
+	    CDNS_MCP_CMD_WRITE) << CDNS_MCP_CMD_COMMAND_SHIFT |
+	    (uint32_t)msg->addr << CDNS_MCP_CMD_REG_ADDR_SHIFT;
+	if (msg->flags == SDW_MSG_FLAG_WRITE)
+		data |= msg->buf[0];
+	if (msg->ssp_sync)
+		data |= CDNS_MCP_CMD_SSP_TAG;
+	cdns_writel(sc, sc->ip_offset + CDNS_IP_MCP_CMD_BASE, data);
+	mtx_unlock(&sc->mtx);
+	return (0);
+}
+
+enum sdw_command_response
+cdns_xfer_defer_wait(struct sdw_bus *bus, struct sdw_msg *msg)
+{
+	struct intelsdw_softc *sc = bus_to_cdns(bus);
+	enum sdw_command_response r;
+
+	mtx_lock(&sc->mtx);
+	if (!cdns_wait_response(sc, sc->defer_seq)) {
+		sc->cnt_timeouts++;
+		mtx_unlock(&sc->mtx);
+		device_printf(sc->dev, "bank switch command timed out\n");
+		return (SDW_CMD_TIMEOUT);
+	}
+	r = cdns_fill_msg_resp(sc, msg, 1, 0);
+	mtx_unlock(&sc->mtx);
+	return (r);
+}
+
+/* cdns_bus_conf(): the clock divider of the next bank. */
+int
+cdns_bus_conf(struct sdw_bus *bus, struct sdw_bus_params *p)
+{
+	struct intelsdw_softc *sc = bus_to_cdns(bus);
+	uint32_t div;
+
+	if (p->curr_dr_freq == 0)
+		return (EINVAL);
+	div = bus->prop.mclk_freq * SDW_DOUBLE_RATE_FACTOR / p->curr_dr_freq;
+	cdns_updatel(sc, p->next_bank ? CDNS_MCP_CLK_CTRL1 : CDNS_MCP_CLK_CTRL0,
+	    CDNS_MCP_CLK_MCLKD_MASK, div - 1);
+	return (0);
+}
+
+/* cdns_port_params(): word length, flow and data mode. */
+int
+cdns_port_params(struct sdw_bus *bus, int port,
+    const struct sdw_port_params *p, int bank)
+{
+	struct intelsdw_softc *sc = bus_to_cdns(bus);
+	uint32_t v;
+
+	v = cdns_readl(sc, CDNS_DPN_CONFIG(port, bank));
+	v &= ~(CDNS_DPN_CONFIG_WL_MASK | CDNS_DPN_CONFIG_PORT_FLOW_MASK |
+	    CDNS_DPN_CONFIG_PORT_DAT_MASK);
+	v |= (p->bps - 1) << CDNS_DPN_CONFIG_WL_SHIFT |
+	    p->flow_mode | (uint32_t)p->data_mode <<
+	    CDNS_DPN_CONFIG_PORT_DAT_SHIFT;
+	cdns_writel(sc, CDNS_DPN_CONFIG(port, bank), v);
+	return (0);
+}
+
+/* cdns_transport_params(): grouping, packing, offsets, columns, interval. */
+int
+cdns_transport_params(struct sdw_bus *bus, int port,
+    const struct sdw_transport_params *t, int bank)
+{
+	struct intelsdw_softc *sc = bus_to_cdns(bus);
+	uint32_t v;
+
+	v = cdns_readl(sc, CDNS_DPN_CONFIG(port, bank));
+	v &= ~(CDNS_DPN_CONFIG_BGC_MASK | CDNS_DPN_CONFIG_BPM);
+	v |= (uint32_t)t->blk_grp_ctrl << CDNS_DPN_CONFIG_BGC_SHIFT;
+	if (t->blk_pkg_mode)
+		v |= CDNS_DPN_CONFIG_BPM;
+	cdns_writel(sc, CDNS_DPN_CONFIG(port, bank), v);
+	cdns_writel(sc, CDNS_DPN_OFFSET_CTRL(port, bank),
+	    t->offset1 | (uint32_t)t->offset2 << 8);
+	cdns_writel(sc, CDNS_DPN_HCTRL(port, bank),
+	    t->hstop | (uint32_t)t->hstart << 4 | (uint32_t)t->lane_ctrl << 8);
+	cdns_writel(sc, CDNS_DPN_SAMPLE_CTRL(port, bank),
+	    t->sample_interval - 1);
+	return (0);
+}
+
+/* cdns_port_enable(): the channels of the next bank. */
+int
+cdns_port_enable(struct sdw_bus *bus, int port, uint32_t ch_mask, int bank)
+{
+	cdns_writel(bus_to_cdns(bus), CDNS_DPN_CH_EN(port, bank), ch_mask);
+	return (0);
+}
+
+/*
+ * sdw_cdns_config_stream(): the port's direction and the PDI that feeds
+ * it (PDI n drives data port n), with its channels.
+ */
+void
+sdw_cdns_config_stream(struct intelsdw_softc *sc, int pdi, int ch, int dir)
+{
+	cdns_updatel(sc, CDNS_PORTCTRL(pdi), CDNS_PORTCTRL_DIRN |
+	    CDNS_PORTCTRL_TEST_FAILED, dir == SDW_DATA_DIR_RX ?
+	    CDNS_PORTCTRL_DIRN : 0);
+	cdns_writel(sc, CDNS_PDI_CONFIG(pdi), (uint32_t)pdi |
+	    CDNS_PDI_CONFIG_SOFT_RESET |
+	    ((1u << ch) - 1) << CDNS_PDI_CONFIG_CHANNEL_SHIFT);
+}
+
 uint32_t
 cdns_read_ping_status(struct sdw_bus *bus)
 {

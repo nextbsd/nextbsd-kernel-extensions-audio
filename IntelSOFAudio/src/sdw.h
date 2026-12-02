@@ -81,8 +81,37 @@
 #define	SDW_SCP_BASE_CLOCK_32000000_HZ	0x5
 #define	SDW_SCP_DEVID_0			0x50	/* .. 0x55 */
 #define	SDW_SCP_SDCA_INT1		0x58
+#define	SDW_SCP_FRAMECTRL_B0		0x60
+#define	SDW_SCP_FRAMECTRL_B1		0x70
 #define	SDW_SCP_BUSCLOCK_SCALE_B0	0x62
 #define	SDW_SCP_BUSCLOCK_SCALE_B1	0x72
+
+/* Data port n registers (SoundWire 1.2, 6.3); bank 1 is bank 0 + 0x10. */
+#define	SDW_DPN_SIZE			0x100
+#define	SDW_DPN_INT(n)			(0x00 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_INTMASK(n)		(0x01 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_PORTCTRL(n)		(0x02 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_BLOCKCTRL1(n)		(0x03 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_PREPARESTATUS(n)	(0x04 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_PREPARECTRL(n)		(0x05 + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_CHANNELEN(n, b)		(0x20 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_BLOCKCTRL2(n, b)	(0x21 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_SAMPLECTRL1(n, b)	(0x22 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_SAMPLECTRL2(n, b)	(0x23 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_OFFSETCTRL1(n, b)	(0x24 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_OFFSETCTRL2(n, b)	(0x25 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_HCTRL(n, b)		(0x26 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_BLOCKCTRL3(n, b)	(0x27 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_LANECTRL(n, b)		(0x28 + 0x10 * (b) + SDW_DPN_SIZE * (n))
+#define	SDW_DPN_PORTCTRL_FLOWMODE_MASK	0x03
+#define	SDW_DPN_PORTCTRL_DATAMODE_SHIFT	2
+#define	SDW_DPN_HCTRL_HSTART_SHIFT	4
+
+/* Data port types (DisCo mipi-sdw-data-port-type). */
+#define	SDW_DPN_FULL			0
+#define	SDW_DPN_SIMPLE			1
+#define	SDW_DPN_REDUCED			2
+#define	SDW_MAX_PORTS			15
 
 #define	SDW_NUM_DEV_ID_REGISTERS	6
 #define	SDW_ENUM_DEV_NUM		0
@@ -160,8 +189,21 @@ struct sdw_master_prop {
 	bool		clk_stop_mode1;
 };
 
+/* A peripheral data port's DisCo properties (struct sdw_dpn_prop). */
+struct sdw_dpn_prop {
+	bool		present;
+	uint8_t		type;		/* SDW_DPN_* */
+	bool		simple_ch_prep_sm;
+	bool		read_only_wordlength;
+	uint32_t	imp_def_interrupts;
+	uint32_t	ch_prep_timeout;	/* ms */
+	uint32_t	min_ch;
+	uint32_t	max_ch;
+};
+
 /* Peripheral properties from DisCo (sdw_slave_read_prop()). */
 struct sdw_slave_prop {
+	struct sdw_dpn_prop dpn[SDW_MAX_PORTS];	/* index: port number */
 	uint32_t	sw_if_rev;
 	uint32_t	source_ports;
 	uint32_t	sink_ports;
@@ -176,11 +218,53 @@ struct sdw_slave_prop {
 struct sdw_bus;
 struct sdw_regcache;
 
-/* What the bus needs from a master (struct sdw_master_ops). */
+/* Transport parameters of one port (struct sdw_transport_params). */
+struct sdw_transport_params {
+	bool		blk_grp_ctrl_valid;
+	uint8_t		blk_grp_ctrl;
+	uint8_t		blk_pkg_mode;
+	uint8_t		lane_ctrl;
+	uint16_t	sample_interval;
+	uint16_t	offset1;
+	uint16_t	offset2;
+	uint8_t		hstart;
+	uint8_t		hstop;
+};
+
+/* Port parameters (struct sdw_port_params). */
+struct sdw_port_params {
+	uint32_t	bps;
+	uint8_t		flow_mode;	/* 0: isochronous */
+	uint8_t		data_mode;	/* 0: normal */
+};
+
+/* Bus parameters (struct sdw_bus_params). */
+struct sdw_bus_params {
+	uint32_t	curr_dr_freq;	/* double-rate bus frequency */
+	uint32_t	bandwidth;	/* bits per second in use */
+	uint32_t	row;
+	uint32_t	col;
+	int		curr_bank;
+	int		next_bank;
+};
+
+/* What the bus needs from a master (struct sdw_master_ops, port ops). */
 struct sdw_master_ops {
 	enum sdw_command_response (*xfer_msg)(struct sdw_bus *,
 	    struct sdw_msg *);
 	uint32_t (*read_ping_status)(struct sdw_bus *);
+	/* Queue a message without waiting (multi-link bank switch). */
+	int	(*xfer_msg_defer)(struct sdw_bus *, struct sdw_msg *);
+	enum sdw_command_response (*xfer_defer_wait)(struct sdw_bus *,
+	    struct sdw_msg *);
+	int	(*set_bus_conf)(struct sdw_bus *, struct sdw_bus_params *);
+	int	(*pre_bank_switch)(struct sdw_bus *);
+	int	(*post_bank_switch)(struct sdw_bus *);
+	int	(*dpn_set_port_params)(struct sdw_bus *, int,
+		    const struct sdw_port_params *, int);
+	int	(*dpn_set_transport_params)(struct sdw_bus *, int,
+		    const struct sdw_transport_params *, int);
+	int	(*dpn_port_enable_ch)(struct sdw_bus *, int, uint32_t, int);
 };
 
 /* A peripheral the platform firmware describes, or one that showed up. */
@@ -213,6 +297,9 @@ struct sdw_bus {
 	const struct sdw_master_ops *ops;
 	struct sdw_master_prop	 prop;
 	uint32_t		 curr_dr_freq;	/* double-rate bus frequency */
+	struct sdw_bus_params	 params;
+	bool			 multi_link;	/* bank switches use SYNCGO */
+	int			 nstreams;	/* streams prepared on the bus */
 	struct sx		 msg_lock;	/* one message at a time */
 	struct sx		 bus_lock;	/* slaves, numbering */
 	struct sdw_slave	 slaves[SDW_MAX_DEVICES];
@@ -231,6 +318,8 @@ void	sdw_bus_fini(struct sdw_bus *);
 struct sdw_slave *sdw_bus_add_slave(struct sdw_bus *, uint64_t,
 	    const char *);
 int	sdw_transfer(struct sdw_bus *, struct sdw_msg *);
+int	sdw_transfer_raw(struct sdw_bus *, struct sdw_msg *);
+void	sdw_bus_reset_params(struct sdw_bus *);
 int	sdw_read(struct sdw_slave *, uint32_t, uint8_t *);
 int	sdw_write(struct sdw_slave *, uint32_t, uint8_t);
 int	sdw_nread(struct sdw_slave *, uint32_t, size_t, uint8_t *);
@@ -245,6 +334,70 @@ int	sdw_find_row_index(int);
 int	sdw_find_col_index(int);
 void	sdw_bus_sysctl(struct sdw_bus *, struct sysctl_ctx_list *,
 	    struct sysctl_oid_list *);
+
+/*
+ * sdw_stream.c: streams (stream.c, generic_bandwidth_allocation.c). A
+ * stream spans one port of each master it uses (one per link) and one
+ * port of each peripheral on those links.
+ */
+#define	SDW_STREAM_MAX_MASTERS		4
+#define	SDW_STREAM_MAX_SLAVES		2
+
+enum sdw_stream_state {
+	SDW_STREAM_ALLOCATED = 0,
+	SDW_STREAM_CONFIGURED,
+	SDW_STREAM_PREPARED,
+	SDW_STREAM_ENABLED,
+	SDW_STREAM_DISABLED,
+	SDW_STREAM_DEPREPARED,
+	SDW_STREAM_RELEASED,
+};
+
+struct sdw_port_runtime {
+	int				 num;
+	uint32_t			 ch_mask;
+	struct sdw_transport_params	 tp;
+	struct sdw_port_params		 pp;
+};
+
+struct sdw_slave_runtime {
+	struct sdw_slave		*slave;
+	struct sdw_port_runtime		 port;
+};
+
+struct sdw_master_runtime {
+	struct sdw_bus			*bus;
+	uint32_t			 ch_count;
+	struct sdw_port_runtime		 port;
+	struct sdw_slave_runtime	 s_rt[SDW_STREAM_MAX_SLAVES];
+	int				 ns;
+};
+
+struct sdw_stream {
+	const char			*name;
+	enum sdw_stream_state		 state;
+	int				 direction;	/* 0: to peripherals */
+	uint32_t			 rate;
+	uint32_t			 bps;
+	uint32_t			 ch;
+	struct sdw_master_runtime	 m_rt[SDW_STREAM_MAX_MASTERS];
+	int				 nm;
+};
+
+#define	SDW_DATA_DIR_TX		0	/* master to peripheral: playback */
+#define	SDW_DATA_DIR_RX		1
+
+void	sdw_stream_init(struct sdw_stream *, const char *, int, uint32_t,
+	    uint32_t, uint32_t);
+int	sdw_stream_add_master(struct sdw_stream *, struct sdw_bus *, int,
+	    uint32_t);
+int	sdw_stream_add_slave(struct sdw_stream *, struct sdw_bus *,
+	    struct sdw_slave *, int, uint32_t);
+int	sdw_prepare_stream(struct sdw_stream *);
+int	sdw_enable_stream(struct sdw_stream *);
+int	sdw_disable_stream(struct sdw_stream *);
+int	sdw_deprepare_stream(struct sdw_stream *);
+int	sdw_compute_params(struct sdw_bus *, struct sdw_stream *);
 
 /* sdw_acpi.c: DisCo from ACPI. */
 int	sdw_acpi_link_prop(device_t, int, struct sdw_master_prop *);

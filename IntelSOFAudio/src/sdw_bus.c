@@ -114,7 +114,21 @@ sdw_bus_init(struct sdw_bus *bus, device_t dev, int link,
 	/* Device number 0 is for enumeration; numbers start at 1. */
 	bus->assigned = 1u << SDW_ENUM_DEV_NUM;
 	bus->curr_dr_freq = bus->prop.max_clk_freq * SDW_DOUBLE_RATE_FACTOR;
+	sdw_bus_reset_params(bus);
 	return (0);
+}
+
+/* After a bus reset: bank 0 is active, nothing streams. */
+void
+sdw_bus_reset_params(struct sdw_bus *bus)
+{
+	memset(&bus->params, 0, sizeof(bus->params));
+	bus->params.curr_dr_freq = bus->curr_dr_freq;
+	bus->params.row = bus->prop.default_row;
+	bus->params.col = bus->prop.default_col;
+	bus->params.curr_bank = 0;
+	bus->params.next_bank = 1;
+	bus->nstreams = 0;
 }
 
 void
@@ -259,6 +273,13 @@ sdw_transfer_locked(struct sdw_bus *bus, struct sdw_msg *msg)
 		    "read", msg->dev_num, msg->addr, msg->len, error);
 	}
 	return (error);
+}
+
+/* A transfer by a caller that holds msg_lock (the bank switch). */
+int
+sdw_transfer_raw(struct sdw_bus *bus, struct sdw_msg *msg)
+{
+	return (sdw_transfer_locked(bus, msg));
 }
 
 int

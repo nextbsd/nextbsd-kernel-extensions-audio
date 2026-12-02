@@ -166,6 +166,43 @@
 #define	CDNS_MCP_RESP_ACK		(1u << 0)
 #define	CDNS_MCP_RESP_NACK		(1u << 1)
 #define	CDNS_SCP_RX_FIFOLEVEL		2
+
+/* Data ports and PDIs. */
+#define	CDNS_DP_SIZE			128
+#define	CDNS_DPN_CONFIG(n, b)		(0x100 + 0x18 * (b) + CDNS_DP_SIZE * (n))
+#define	CDNS_DPN_CH_EN(n, b)		(0x104 + 0x18 * (b) + CDNS_DP_SIZE * (n))
+#define	CDNS_DPN_SAMPLE_CTRL(n, b)	(0x108 + 0x18 * (b) + CDNS_DP_SIZE * (n))
+#define	CDNS_DPN_OFFSET_CTRL(n, b)	(0x10c + 0x18 * (b) + CDNS_DP_SIZE * (n))
+#define	CDNS_DPN_HCTRL(n, b)		(0x110 + 0x18 * (b) + CDNS_DP_SIZE * (n))
+#define	CDNS_DPN_CONFIG_BPM		(1u << 18)
+#define	CDNS_DPN_CONFIG_BGC_SHIFT	16
+#define	CDNS_DPN_CONFIG_BGC_MASK	(0x3u << 16)
+#define	CDNS_DPN_CONFIG_WL_SHIFT	8
+#define	CDNS_DPN_CONFIG_WL_MASK		(0x1fu << 8)
+#define	CDNS_DPN_CONFIG_PORT_DAT_SHIFT	2
+#define	CDNS_DPN_CONFIG_PORT_DAT_MASK	(0x3u << 2)
+#define	CDNS_DPN_CONFIG_PORT_FLOW_MASK	0x3u
+#define	CDNS_PORTCTRL(n)		(0x130 + 0x80 * (n))
+#define	CDNS_PORTCTRL_TEST_FAILED	(1u << 1)
+#define	CDNS_PORTCTRL_DIRN		(1u << 7)
+#define	CDNS_PDI_CONFIG(n)		(0x1100 + 16 * (n))
+#define	CDNS_PDI_CONFIG_SOFT_RESET	(1u << 24)
+#define	CDNS_PDI_CONFIG_CHANNEL_SHIFT	8
+
+/* Shim PCM stream capabilities and channel maps (16 bit). */
+#define	SDW_SHIM_PCMSCAP(x)		(0x020 + 0x60 * (x))
+#define	SDW_SHIM_PCMSYCHM(x, y)		(0x022 + 0x60 * (x) + 2 * (y))
+#define	SDW_SHIM_PCMSYCHC(x, y)		(0x042 + 0x60 * (x) + 2 * (y))
+#define	SDW_SHIM_PCMSYCM_HCHN_SHIFT	4
+#define	SDW_SHIM_PCMSYCM_STREAM_SHIFT	8
+#define	SDW_SHIM_PCMSYCM_DIR		(1u << 15)
+
+/* ALH stream configuration, relative to SDW_ALH_BASE. */
+#define	SDW_ALH_STRMZCFG(x)		(4 * (x))
+#define	SDW_ALH_STRMZCFG_DMAT_VAL	0x3
+#define	SDW_ALH_STRMZCFG_DMAT_MASK	0xffu
+#define	SDW_ALH_STRMZCFG_CHN_SHIFT	16
+#define	SDW_ALH_STRMZCFG_CHN_MASK	(0xfu << 16)
 #define	CDNS_TX_TIMEOUT_MS		500
 
 /* Linux waits this long after starting the bus before checking it. */
@@ -198,6 +235,7 @@ struct intelsdw_softc {
 	bool			 started;
 	int			 attach_polls;
 
+	uint32_t		 defer_seq;	/* rx_seq at the deferred send */
 	struct task		 status_task;
 	struct timeout_task	 attach_task;
 	struct sysctl_ctx_list	 sysctl_ctx;
@@ -227,10 +265,23 @@ void	sdw_cdns_status_task(void *, int);
 void	sdw_cdns_attach_task(void *, int);
 enum sdw_command_response cdns_xfer_msg(struct sdw_bus *, struct sdw_msg *);
 uint32_t cdns_read_ping_status(struct sdw_bus *);
+int	cdns_xfer_msg_defer(struct sdw_bus *, struct sdw_msg *);
+enum sdw_command_response cdns_xfer_defer_wait(struct sdw_bus *,
+	    struct sdw_msg *);
+int	cdns_bus_conf(struct sdw_bus *, struct sdw_bus_params *);
+int	cdns_port_params(struct sdw_bus *, int, const struct sdw_port_params *,
+	    int);
+int	cdns_transport_params(struct sdw_bus *, int,
+	    const struct sdw_transport_params *, int);
+int	cdns_port_enable(struct sdw_bus *, int, uint32_t, int);
+void	sdw_cdns_config_stream(struct intelsdw_softc *, int, int, int);
 
 /* sdw_intel.c: the master. */
 int	intelsdw_startup(struct intelsdw_softc *);
 void	intelsdw_shutdown(struct intelsdw_softc *);
 void	intelsdw_intr(void *);
+int	intelsdw_pdi_configure(struct intelsdw_softc *, int, int, int);
+struct sdw_slave *intelsdw_find_slave(struct intelsdw_softc *, uint16_t,
+	    uint16_t);
 
 #endif /* _SDW_INTEL_H_ */

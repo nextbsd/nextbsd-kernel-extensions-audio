@@ -333,6 +333,47 @@ sdw_acpi_link_prop(device_t pci, int link, struct sdw_master_prop *prop)
 	return (0);
 }
 
+/*
+ * sdw_slave_read_dpn(): the data port subproperties of every port in the
+ * source and sink lists ("mipi-sdw-dp-N-sink-subproperties" ...).
+ */
+static void
+sdw_acpi_dpn(const struct sdw_dsd *d, struct sdw_slave *s)
+{
+	struct sdw_dpn_prop *dp;
+	struct sdw_dsd p;
+	char name[48];
+	uint32_t ports, v;
+	int n;
+
+	ports = s->prop.source_ports | s->prop.sink_ports;
+	for (n = 1; n < SDW_MAX_PORTS; n++) {
+		if ((ports & (1u << n)) == 0)
+			continue;
+		snprintf(name, sizeof(name), "mipi-sdw-dp-%d-%s-subproperties",
+		    n, (s->prop.sink_ports & (1u << n)) ? "sink" : "source");
+		if (sdw_dsd_child(d, name, &p) != 0)
+			continue;
+		dp = &s->prop.dpn[n];
+		dp->present = true;
+		if (sdw_dsd_u32(&p, "mipi-sdw-data-port-type", &v))
+			dp->type = (uint8_t)v;
+		dp->simple_ch_prep_sm = sdw_dsd_bool(&p,
+		    "mipi-sdw-simplified-channel-prepare-sm");
+		dp->read_only_wordlength = sdw_dsd_bool(&p,
+		    "mipi-sdw-read-only-wordlength");
+		(void)sdw_dsd_u32(&p, "mipi-sdw-imp-def-dpn-interrupts-supported",
+		    &dp->imp_def_interrupts);
+		(void)sdw_dsd_u32(&p, "mipi-sdw-port-channelprepare-timeout",
+		    &dp->ch_prep_timeout);
+		(void)sdw_dsd_u32(&p, "mipi-sdw-min-channel-number",
+		    &dp->min_ch);
+		(void)sdw_dsd_u32(&p, "mipi-sdw-max-channel-number",
+		    &dp->max_ch);
+		sdw_dsd_free(&p);
+	}
+}
+
 struct sdw_acpi_walk {
 	struct sdw_bus	*bus;
 	int		 found;
@@ -383,6 +424,7 @@ sdw_acpi_slave_cb(ACPI_HANDLE h, UINT32 level, void *arg, void **ret)
 		    "mipi-sdw-bank-delay-support");
 		s->prop.have_dp0 = d.hier != NULL &&
 		    sdw_dsd_find(d.hier, "mipi-sdw-dp-0-subproperties") != NULL;
+		sdw_acpi_dpn(&d, s);
 		sdw_dsd_free(&d);
 	}
 	return (AE_OK);
