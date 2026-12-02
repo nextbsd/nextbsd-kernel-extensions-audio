@@ -21,7 +21,9 @@ PY=${PYTHON:-python3}
 	--short sdw --pcm 2,4 --source "sof-bin v2.2.6" \
 	"$T/sof-adl-rt1316-l12-rt714-l0.tplg" -o "$SRC/sof_tplg_adl_sdw.c"
 
-# The T7 test fixture: PCM 0 through SSP0 in internal loopback.
+# The T7 test fixture: PCM 2 through SSP2 in internal loopback. On the
+# XPS 13 9320 only SSP2 clocks; SSP0 and SSP1 accept their configuration
+# but never drain their FIFOs.
 "$PY" "$HERE/tplg2c.py" --tplgtool "$TOOL" --name adl_nocodec \
-	--short nocodec --pcm 0 --source "sof-bin v2.2.6" \
+	--short nocodec --pcm 2 --source "sof-bin v2.2.6" \
 	"$T/sof-adl-nocodec.tplg" -o "$SRC/sof_tplg_adl_nocodec.c"

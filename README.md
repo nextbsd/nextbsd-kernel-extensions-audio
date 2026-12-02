@@ -48,4 +48,7 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
   (`IntelSOFAudio/src/sof_tplg_*.c`, E39 T6). There is no topology parser in
   the kernel. The `.tplg` is read with `tplgtool2.py` from
   thesofproject/sof-test (BSD-3-Clause), which is not copied here.
+- `tools/tonecheck/`: fits a sine tone to a raw S32_LE recording and prints
+  the correlation; used with `dev.sof.N.pcm_test` and `dev.sof.N.pcm_capture`
+  (E39 T7).
 - `tests/data/`: reference output from real machines.

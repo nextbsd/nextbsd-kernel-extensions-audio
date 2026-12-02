@@ -675,11 +675,18 @@ def main():
     ap.add_argument("--pcm", required=True, help="PCM ids to keep, comma separated")
     ap.add_argument("--source", default="", help="where the .tplg came from")
     ap.add_argument("--list", action="store_true", help="print the widget list")
+    ap.add_argument("--core0", action="store_true",
+                    help="run every pipeline and component on DSP core 0")
     ap.add_argument("-o", "--output")
     ap.add_argument("tplg")
     args = ap.parse_args()
 
     tp = Tplg(args.tplgtool, args.tplg)
+    if args.core0:
+        for w in tp.widgets:
+            w.core = 0
+            if TKN["SCHED_CORE"] in w.tok:
+                w.tok[TKN["SCHED_CORE"]] = 0
     want = [int(x) for x in args.pcm.split(",")]
     pcms = {int(p["pcm_id"]): p for p in tp.pcms}
     gen = Gen(tp, args.name)
