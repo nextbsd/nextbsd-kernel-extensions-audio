@@ -555,12 +555,14 @@ sof_ipc_rx(struct sof_softc *sc, uint32_t tdr, uint32_t tdd)
 	case SOF_IPC_GLB_TRACE_MSG:
 		sof_trace_rx(sc, &hdr);
 		break;
+	case SOF_IPC_GLB_STREAM_MSG:	/* position, xrun */
+		sof_pcm_rx(sc, &hdr);
+		break;
 	case SOF_IPC_GLB_REPLY:
 	case SOF_IPC_FW_READY:
 	case SOF_IPC_GLB_COMPOUND:
 	case SOF_IPC_GLB_TPLG_MSG:
 	case SOF_IPC_GLB_PM_MSG:
-	case SOF_IPC_GLB_STREAM_MSG:	/* T7: position, xrun */
 	case SOF_IPC_GLB_COMP_MSG:	/* T15: control changes */
 		break;
 	default:

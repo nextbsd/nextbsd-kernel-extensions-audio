@@ -55,6 +55,7 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/taskqueue.h>
 #include <sys/time.h>
@@ -400,7 +401,10 @@ sof_boot(struct sof_softc *sc)
 	int error, ms;
 
 	/* Whatever the old firmware held is gone. */
+	sx_xlock(&sc->pcm_sx);
+	sof_pcm_reset(sc);
 	sof_tplg_reset(sc);
+	sx_xunlock(&sc->pcm_sx);
 	error = sof_boot_firmware(sc);
 	SOF_LOCK(sc);
 	if (error == 0) {
@@ -1063,6 +1067,7 @@ sof_attach(device_t dev)
 	sof_sysctl_init(sc);
 	(void)sof_trace_attach(sc);
 	sof_tplg_attach(sc);
+	sof_pcm_attach(sc);
 
 	boot = 1;
 	TUNABLE_INT_FETCH("hw.sof.boot_fw", &boot);
@@ -1105,6 +1110,7 @@ sof_detach(device_t dev)
 	sysctl_ctx_free(&sc->sysctl_ctx);
 	sof_trace_detach(sc);
 	taskqueue_drain(taskqueue_thread, &sc->boot_task);
+	sof_pcm_detach(sc);
 
 	SOF_LOCK(sc);
 	sof_trace_stop(sc);

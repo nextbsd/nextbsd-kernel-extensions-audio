@@ -68,6 +68,44 @@ struct sof_dma {
 	bus_size_t	 size;
 };
 
+/* A host stream (T7). */
+#define	SOF_PCM_SLOTS		4
+
+struct sof_pcm {
+	bool			 open;		/* buffers allocated */
+	bool			 prepared;	/* descriptor set, PCM_PARAMS sent */
+	bool			 running;
+	uint32_t		 tidx;		/* PCM index in the topology */
+	uint32_t		 dir;		/* SOF_IPC_STREAM_* */
+	uint32_t		 comp_id;	/* the host component */
+	int			 index;		/* HDA stream descriptor */
+	int			 tag;
+	struct sof_dma		 buf;
+	struct sof_dma		 bdl;
+	uint32_t		 bufsize;
+	uint32_t		 period_bytes;
+	uint32_t		 frame_bytes;
+	uint32_t		 rate;
+	uint32_t		 channels;
+	uint32_t		 frame_fmt;
+	uint32_t		 posn_offset;	/* in the stream window */
+	/* From the position messages. */
+	uint64_t		 nposn;
+	uint64_t		 bytes;		/* moved since start */
+	uint64_t		 bytes_first;
+	uint32_t		 posn_last;	/* host_posn, in the buffer */
+	sbintime_t		 t_first;
+	sbintime_t		 t_last;
+	/* From DPIB, sampled by the tone test. */
+	uint64_t		 dpib_bytes;
+	uint32_t		 dpib_last;
+	sbintime_t		 dpib_t0;
+	sbintime_t		 dpib_t1;
+	uint32_t		 xruns;
+	uint32_t		 starts;
+	uint32_t		 ipc_errors;
+};
+
 struct sof_softc {
 	device_t		 dev;
 	const struct sof_chip	*chip;
@@ -209,6 +247,13 @@ struct sof_softc {
 	uint32_t		 tplg_up;	/* bit per PCM set up in the DSP */
 	uint32_t		 fw_cores;	/* PM_CORE_ENABLE mask in force */
 	int			 tplg_autoload;
+
+	/* Host streams (T7), under pcm_sx. */
+	struct sof_pcm		 pcm[SOF_PCM_SLOTS];
+	uint8_t			*pcm_snap;	/* the last tone test's capture */
+	size_t			 pcm_snap_len;
+	char			 pcm_test_result[512];
+	uint64_t		 cnt_posn_stray;
 	uint64_t		 cnt_cldma;
 	uint64_t		 cnt_sdw;
 	uint64_t		 cnt_stream;
@@ -305,6 +350,17 @@ int	sof_tplg_pcm_setup(struct sof_softc *, uint32_t);
 int	sof_tplg_pcm_free(struct sof_softc *, uint32_t);
 int	sof_tplg_setup_all(struct sof_softc *);
 int	sof_tplg_free_all(struct sof_softc *);
+
+/* sof_pcm.c: host streams (T7). */
+void	sof_pcm_attach(struct sof_softc *);
+void	sof_pcm_detach(struct sof_softc *);
+void	sof_pcm_reset(struct sof_softc *);
+void	sof_pcm_rx(struct sof_softc *, const struct sof_ipc_cmd_hdr *);
+int	sof_pcm_open(struct sof_softc *, int, uint32_t, uint32_t, uint32_t,
+	    uint32_t, uint32_t);
+int	sof_pcm_start(struct sof_softc *, int);
+int	sof_pcm_stop(struct sof_softc *, int);
+int	sof_pcm_close(struct sof_softc *, int);
 
 /* sof_pci.c */
 void	sof_intctl_update(struct sof_softc *, uint32_t, uint32_t);
