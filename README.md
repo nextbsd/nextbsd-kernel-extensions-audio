@@ -48,6 +48,16 @@ like this one ([thesofproject discussion #9506](https://github.com/orgs/thesofpr
   (`sdw_acpi.c`), the Intel/Cadence master (`sdw_intel.c`, `sdw_cdns.c`), one
   `intelsdwN` device per link with an `sdwM` device per peripheral, and a
   regmap with SoundWire paging, MBQ and SDCA addressing (`sdw_regmap.c`).
+  It ships as one kext, `IntelSOFAudio.kext` (`org.nextbsd.driver.IntelSOFAudio`),
+  with the RT1316/RT714 codec drivers (T11/T12), pcm(4) and the sof-bin
+  firmware inside.
+- Packaging (E39 T21): CI wraps the module with `tools/ko2kext.sh`, takes its
+  IOPCIPrimaryMatch personality from `MODULE_PNP_INFO` with
+  `tools/gen-sof-personalities.sh`, stamps the kernel ABI with
+  `tools/stamp-kernel-abi.py`, applies `data/osbundlerequired.tsv` and checks
+  every symbol resolves. A `main` build publishes `audio-kexts-amd64.tar.gz`
+  to the `continuous` release, which nextbsd-pkg packages as
+  `NextBSD-kernel-extensions-audio`.
 - `tools/tplg2c.py`, `tools/gen-tplg.sh`: turn the pinned SOF topology
   (`.tplg`) into the static C tables `sof(4)` replays after `fw_ready`
   (`IntelSOFAudio/src/sof_tplg_*.c`, E39 T6). There is no topology parser in

@@ -9,8 +9,9 @@
 # module file. A bundle like this loads with `kextload <bundle>` from any
 # directory. A firmware directory, if given, is copied to
 # Contents/Resources/firmware, where firmware(9) looks for a loaded kext's
-# images (e.g. firmware-dir/intel/sof/sof-adl.ri). Packaging for the image (personalities from MODULE_PNP_INFO,
-# OSBundleLibraries, firmware) is T21's job.
+# images (e.g. firmware-dir/intel/sof/sof-adl.ri). The shipped bundle is
+# made by CI instead (ko2kext.sh, gen-sof-personalities.sh,
+# stamp-kernel-abi.py; .github/workflows/build.yml).
 set -eu
 
 [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: mkkext.sh <kext-dir> <module.ko> <outdir> <kernel-abi-version> [firmware-dir]" >&2; exit 1; }
