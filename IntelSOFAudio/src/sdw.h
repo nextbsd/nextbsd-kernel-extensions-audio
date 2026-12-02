@@ -218,6 +218,17 @@ struct sdw_slave_prop {
 struct sdw_bus;
 struct sdw_regcache;
 
+/*
+ * What a codec driver offers the machine layer (sof_machine.c): power up
+ * for a stream (still muted), unmute, mute, power down, and a status line.
+ */
+struct sdw_codec_ops {
+	int	(*prepare)(device_t);
+	int	(*mute)(device_t, bool);
+	int	(*deprepare)(device_t);
+	int	(*status)(device_t, char *, size_t);
+};
+
 /* Transport parameters of one port (struct sdw_transport_params). */
 struct sdw_transport_params {
 	bool		blk_grp_ctrl_valid;
@@ -284,6 +295,8 @@ struct sdw_slave {
 	uint32_t		 unattach_count;
 	uint32_t		 init_errors;
 	struct sdw_regcache	*cache;		/* sdw_regmap.c */
+	device_t		 codec;		/* the codec driver, if one */
+	const struct sdw_codec_ops *codec_ops;
 	char			 reg_result[128];
 };
 

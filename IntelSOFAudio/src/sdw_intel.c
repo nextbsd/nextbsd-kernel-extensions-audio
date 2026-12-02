@@ -44,6 +44,7 @@
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
@@ -618,7 +619,7 @@ intelsdw_attach(device_t dev)
 		    s->id.class_id, s->id.unique_id, s->prop.source_ports,
 		    s->prop.sink_ports, s->prop.paging_support ? ", paging" : "",
 		    s->prop.have_dp0 ? ", DP0" : "");
-		child = device_add_child(dev, "sdw", DEVICE_UNIT_ANY);
+		child = device_add_child(dev, NULL, DEVICE_UNIT_ANY);
 		if (child == NULL)
 			continue;
 		device_set_ivars(child, s);
@@ -726,6 +727,32 @@ intelsdw_child_pnpinfo(device_t bus, device_t child, struct sbuf *sb)
 	return (0);
 }
 
+/*
+ * A codec driver loaded after its peripheral attached to the generic sdw
+ * driver takes it over: detach the generic one and probe again (the
+ * generic driver attaches again if the new one does not want it).
+ */
+static void
+intelsdw_driver_added(device_t dev, driver_t *driver)
+{
+	device_t *kids;
+	driver_t *d;
+	int i, n;
+
+	bus_generic_driver_added(dev, driver);
+	if (strcmp(driver->name, "sdw") == 0 ||
+	    device_get_children(dev, &kids, &n) != 0)
+		return;
+	for (i = 0; i < n; i++) {
+		d = device_get_driver(kids[i]);
+		if (d == NULL || strcmp(d->name, "sdw") != 0)
+			continue;
+		if (device_detach(kids[i]) == 0)
+			(void)device_probe_and_attach(kids[i]);
+	}
+	free(kids, M_TEMP);
+}
+
 static device_method_t intelsdw_methods[] = {
 	DEVMETHOD(device_probe,		intelsdw_probe),
 	DEVMETHOD(device_attach,	intelsdw_attach),
@@ -734,6 +761,7 @@ static device_method_t intelsdw_methods[] = {
 	DEVMETHOD(bus_child_location,	intelsdw_child_location),
 	DEVMETHOD(bus_child_pnpinfo,	intelsdw_child_pnpinfo),
 	DEVMETHOD(bus_print_child,	bus_generic_print_child),
+	DEVMETHOD(bus_driver_added,	intelsdw_driver_added),
 	DEVMETHOD_END
 };
 
