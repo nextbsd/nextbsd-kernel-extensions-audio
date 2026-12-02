@@ -55,6 +55,7 @@
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
 #include <sys/sx.h>
@@ -173,6 +174,10 @@ sof_mach_open(struct sof_softc *sc, struct sof_mach_stream *ms,
 
 	sx_assert(&sc->pcm_sx, SA_XLOCKED);
 	memset(ms, 0, sizeof(*ms));
+	if (d->dir == SDW_DATA_DIR_TX && !sc->speaker_enable) {
+		/* hw.sof.speaker=0: the amps are never powered or unmuted. */
+		return (EPERM);
+	}
 	ms->dai = d;
 	ms->slot = slot;
 	error = sof_sdw_stream_open(sc, d, &ms->st, ms->alh);
@@ -452,12 +457,123 @@ sof_sysctl_spk_test(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/*
+ * The microphone link, with the capture port overridable for bring-up
+ * (dev.sof.N.mic_port): the firmware tables describe every RT714 port the
+ * same way, so the port the microphones use is found by trying.
+ */
+static int sof_mic_port = 6;
+static struct sof_mach_stream sof_mic_test_ms;
+
+const struct sof_sdw_dai *
+sof_mach_mic_dai(void)
+{
+	static struct sof_sdw_dai d;
+
+	d = sof_sdw_dais[1];
+	d.port = sof_mic_port;
+	return (&d);
+}
+
+/*
+ * Write "rec <s>" to record the microphones for <s> seconds, or "loop
+ * <s>" to play the speaker tone and record at the same time. The last
+ * 128 ms (S32_LE stereo) land in dev.sof.N.pcm_capture.
+ */
+static int
+sof_sysctl_mic_test(SYSCTL_HANDLER_ARGS)
+{
+	struct sof_softc *sc = arg1;
+	struct sof_mach_stream *mic = &sof_mic_test_ms;
+	struct sof_mach_stream *spk = &sof_spk_test_ms;
+	char buf[64], cmd[16];
+	uint32_t ptidx, ctidx;
+	uint64_t ipc0;
+	struct sbuf sb;
+	int error, n, i;
+	bool loop;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (sscanf(buf, "%15s %d", cmd, &n) != 2 || n < 1 || n > 3600)
+		return (EINVAL);
+	if (strcmp(cmd, "rec") == 0)
+		loop = false;
+	else if (strcmp(cmd, "loop") == 0)
+		loop = true;
+	else
+		return (EINVAL);
+	if (sc->detaching || sc->fw_state != SOF_FW_READY)
+		return (ENXIO);
+	if (sof_mach_tidx(sc, SOF_IPC_STREAM_CAPTURE, &ctidx) != 0 ||
+	    sof_mach_tidx(sc, SOF_IPC_STREAM_PLAYBACK, &ptidx) != 0)
+		return (ENOENT);
+	sbuf_new(&sb, NULL, 1024, SBUF_AUTOEXTEND);
+	sx_xlock(&sc->pcm_sx);
+	ipc0 = sc->cnt_ipc_error + sc->cnt_ipc_timeout;
+	error = sof_mach_open(sc, mic, sof_mach_mic_dai(), 1, ctidx,
+	    SOF_IPC_FRAME_S32_LE, 49152, 12288);
+	if (error == 0 && loop) {
+		error = sof_mach_open(sc, spk, &sof_sdw_dais[0], 0, ptidx,
+		    SOF_IPC_FRAME_S32_LE, 49152, 12288);
+		if (error == 0)
+			sof_mach_fill_tone(sc, 0, 3);
+	}
+	if (error == 0) {
+		memset(sc->pcm[1].buf.vaddr, 0, sc->pcm[1].bufsize);
+		error = sof_mach_start(sc, mic);
+	}
+	if (error == 0 && loop)
+		error = sof_mach_start(sc, spk);
+	for (i = 0; error == 0 && i < n; i++) {
+		pause_sbt("mictest", SBT_1S, 0, 0);
+		if (sc->detaching || sc->fw_state != SOF_FW_READY)
+			error = ENXIO;
+	}
+	if (error == 0) {
+		/* Stop capture first, so its buffer ends with sound. */
+		(void)sof_mach_stop(sc, mic);
+		sof_pcm_snapshot(sc, 1);
+		sbuf_printf(&sb, "%s %d s, microphone port %d, ALH stream %d: "
+		    "%ju capture positions, %ju bytes", cmd, n, sof_mic_port,
+		    mic->alh[0], (uintmax_t)sc->pcm[1].nposn,
+		    (uintmax_t)(sc->pcm[1].bytes - sc->pcm[1].bytes_first));
+		if (loop)
+			sbuf_printf(&sb, "; %ju playback positions",
+			    (uintmax_t)sc->pcm[0].nposn);
+		sof_mach_codec_report(mic, &sb);
+		if (loop)
+			sof_mach_codec_report(spk, &sb);
+	}
+	if (loop)
+		(void)sof_mach_close(sc, spk);
+	(void)sof_mach_close(sc, mic);
+	sbuf_printf(&sb, "\n  IPC errors %ju, capture xruns %u, error %d",
+	    (uintmax_t)(sc->cnt_ipc_error + sc->cnt_ipc_timeout - ipc0),
+	    sc->pcm[1].xruns, error);
+	sx_xunlock(&sc->pcm_sx);
+	if (sbuf_finish(&sb) == 0) {
+		strlcpy(sc->spk_test_result, sbuf_data(&sb),
+		    sizeof(sc->spk_test_result));
+		device_printf(sc->dev, "mic test: %s\n", sbuf_data(&sb));
+	}
+	sbuf_delete(&sb);
+	return (error);
+}
+
 void
 sof_mach_attach(struct sof_softc *sc)
 {
 	struct sysctl_oid_list *kids;
 
 	kids = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+	sc->speaker_enable = 1;
+	TUNABLE_INT_FETCH("hw.sof.speaker", &sc->speaker_enable);
+	SYSCTL_ADD_INT(&sc->sysctl_ctx, kids, OID_AUTO, "speaker", CTLFLAG_RW,
+	    &sc->speaker_enable, 0,
+	    "0: never start the speaker link (silent testing; hw.sof.speaker)");
 	/* pcm(4) on the speaker link (T14, sof_sound.c). */
 	(void)device_add_child(sc->dev, "pcm", DEVICE_UNIT_ANY);
 	bus_attach_children(sc->dev);
@@ -466,6 +582,13 @@ sof_mach_attach(struct sof_softc *sc)
 	    sof_sysctl_spk_test, "A",
 	    "Write \"tone <s> [left|right|both]\" or \"cycle <n>\" to play "
 	    "a 1 kHz test tone through the speakers");
+	SYSCTL_ADD_PROC(&sc->sysctl_ctx, kids, OID_AUTO, "mic_test",
+	    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    sof_sysctl_mic_test, "A",
+	    "Write \"rec <s>\" or \"loop <s>\" (tone out, microphones in); "
+	    "the capture is in pcm_capture, the result in spk_test_result");
+	SYSCTL_ADD_INT(&sc->sysctl_ctx, kids, OID_AUTO, "mic_port",
+	    CTLFLAG_RW, &sof_mic_port, 0, "RT714 data port of the microphones");
 	SYSCTL_ADD_INT(&sc->sysctl_ctx, kids, OID_AUTO, "spk_test_nosdw",
 	    CTLFLAG_RW, &sof_spk_test_nosdw, 0,
 	    "Debug: run spk_test with the SoundWire channels off");
