@@ -26,10 +26,10 @@
  */
 
 /*
- * rt714: the Realtek RT714 SoundWire microphone codec (E39 T12), written
- * from the MIPI SDCA specification: the part is driven through its
- * standard SDCA controls, which were mapped on the XPS 13 9320 with the
- * regmap. Linux's rt715-sdca driver is GPL-only and was not used.
+ * rt714: the Realtek RT714 SoundWire microphone codec (E39 T12). Power,
+ * clocks and gain go through the part's standard SDCA controls, which were
+ * mapped on the XPS 13 9320 with the regmap; the DMIC routing goes through
+ * the vendor registers below.
  *
  * SDCA alone leaves the ADCs on the (unconnected) analog inputs, and port
  * 6 then carries white noise at about -79 dBFS. Four vendor registers,

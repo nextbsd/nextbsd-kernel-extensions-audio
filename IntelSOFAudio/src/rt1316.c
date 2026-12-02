@@ -29,8 +29,7 @@
  * rt1316: the Realtek RT1316 SoundWire smart amplifier (E39 T11), written
  * from the MIPI SDCA specification only: the part is driven through its
  * standard SDCA controls, which were mapped on the XPS 13 9320 with the
- * regmap (dev.sdw.N.reg). Linux's rt1316-sdw.c is GPL-only and was not
- * used, and no vendor-specific registers are written.
+ * regmap (dev.sdw.N.reg). No vendor-specific registers are written.
  *
  * The SmartAmp function is function 4. Its controls used here:
  *   power domain entities 0x31-0x34: REQUESTED_PS (control 0x01) and
