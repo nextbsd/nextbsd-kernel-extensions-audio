@@ -174,6 +174,10 @@ sof_mach_open(struct sof_softc *sc, struct sof_mach_stream *ms,
 
 	sx_assert(&sc->pcm_sx, SA_XLOCKED);
 	memset(ms, 0, sizeof(*ms));
+	if (d->dir == SDW_DATA_DIR_TX && !sc->speaker_enable) {
+		/* hw.sof.speaker=0: the amps are never powered or unmuted. */
+		return (EPERM);
+	}
 	ms->dai = d;
 	ms->slot = slot;
 	error = sof_sdw_stream_open(sc, d, &ms->st, ms->alh);
@@ -565,6 +569,11 @@ sof_mach_attach(struct sof_softc *sc)
 	struct sysctl_oid_list *kids;
 
 	kids = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+	sc->speaker_enable = 1;
+	TUNABLE_INT_FETCH("hw.sof.speaker", &sc->speaker_enable);
+	SYSCTL_ADD_INT(&sc->sysctl_ctx, kids, OID_AUTO, "speaker", CTLFLAG_RW,
+	    &sc->speaker_enable, 0,
+	    "0: never start the speaker link (silent testing; hw.sof.speaker)");
 	/* pcm(4) on the speaker link (T14, sof_sound.c). */
 	(void)device_add_child(sc->dev, "pcm", DEVICE_UNIT_ANY);
 	bus_attach_children(sc->dev);

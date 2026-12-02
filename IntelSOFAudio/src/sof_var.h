@@ -223,6 +223,7 @@ struct sof_softc {
 	char			 sdw_cycle_result[160];
 	char			 sdw_stream_result[512];
 	char			 spk_test_result[768];
+	int			 speaker_enable;	/* hw.sof.speaker */
 
 	/* Counters, exported read-only. */
 	uint64_t		 cnt_intr;	/* filter claimed (GIS set) */
