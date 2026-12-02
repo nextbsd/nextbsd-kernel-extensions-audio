@@ -341,9 +341,96 @@ intelsdw_attach_poll(void *arg, int pending)
 		    hz / 10);
 }
 
+/* intel_pre_bank_switch(): this link takes part in the next SYNCGO. */
+static int
+intelsdw_pre_bank_switch(struct sdw_bus *bus)
+{
+	struct intelsdw_softc *sc = __containerof(bus, struct intelsdw_softc,
+	    bus);
+
+	intelsdw_sync_arm(sc);
+	return (0);
+}
+
+/*
+ * intel_post_bank_switch(): called for every link of the stream; the
+ * first one with CMDSYNC still armed sets SYNCGO for all of them.
+ */
+static int
+intelsdw_post_bank_switch(struct sdw_bus *bus)
+{
+	struct intelsdw_softc *sc = __containerof(bus, struct intelsdw_softc,
+	    bus);
+
+	sx_xlock(&sc->sof->sdw_shim_lock);
+	if (shim_read4(sc, SDW_SHIM_SYNC) & SDW_SHIM_SYNC_CMDSYNC_MASK)
+		shim_write4(sc, SDW_SHIM_SYNC, shim_read4(sc, SDW_SHIM_SYNC) |
+		    SDW_SHIM_SYNC_SYNCGO);
+	sx_xunlock(&sc->sof->sdw_shim_lock);
+	return (0);
+}
+
+/*
+ * intel_pdi_shim_configure(), intel_pdi_alh_configure() and
+ * sdw_cdns_config_stream(): PDI `pdi' of this link carries `ch' channels
+ * in direction `dir'. Returns the ALH stream id the DSP's ALH DAI must
+ * use (bulk PDIs 0 and 1 come first, so PCM PDIs skip two ids).
+ */
+int
+intelsdw_pdi_configure(struct intelsdw_softc *sc, int pdi, int ch, int dir)
+{
+	uint32_t conf, alh;
+	uint16_t map;
+	int id;
+
+	id = sc->link * 16 + pdi + 3;
+	if (pdi >= 2)
+		id += 2;
+	map = (uint16_t)(id << SDW_SHIM_PCMSYCM_STREAM_SHIFT |
+	    (ch - 1) << SDW_SHIM_PCMSYCM_HCHN_SHIFT);
+	if (dir == SDW_DATA_DIR_RX)
+		map |= SDW_SHIM_PCMSYCM_DIR;
+	shim_write2(sc, SDW_SHIM_PCMSYCHM(sc->link, pdi), map);
+
+	alh = SDW_ALH_BASE + SDW_ALH_STRMZCFG(id);
+	conf = bus_read_4(sc->sof->dsp_res, alh);
+	conf &= ~(SDW_ALH_STRMZCFG_DMAT_MASK | SDW_ALH_STRMZCFG_CHN_MASK);
+	conf |= SDW_ALH_STRMZCFG_DMAT_VAL |
+	    (uint32_t)(ch - 1) << SDW_ALH_STRMZCFG_CHN_SHIFT;
+	bus_write_4(sc->sof->dsp_res, alh, conf);
+
+	sdw_cdns_config_stream(sc, pdi, ch, dir);
+	if (sc->bus.debug > 0)
+		device_printf(sc->dev, "PDI %d: %d channels %s, ALH stream "
+		    "%d (PCMSYCHM 0x%04x, STRMZCFG 0x%08x)\n", pdi, ch,
+		    dir == SDW_DATA_DIR_RX ? "in" : "out", id, map, conf);
+	return (id);
+}
+
+/* The described peripheral with this manufacturer and part, if any. */
+struct sdw_slave *
+intelsdw_find_slave(struct intelsdw_softc *sc, uint16_t mfg, uint16_t part)
+{
+	int i;
+
+	for (i = 0; i < sc->bus.nslaves; i++)
+		if (sc->bus.slaves[i].id.mfg_id == mfg &&
+		    sc->bus.slaves[i].id.part_id == part)
+			return (&sc->bus.slaves[i]);
+	return (NULL);
+}
+
 static const struct sdw_master_ops intelsdw_ops = {
 	.xfer_msg = cdns_xfer_msg,
 	.read_ping_status = cdns_read_ping_status,
+	.xfer_msg_defer = cdns_xfer_msg_defer,
+	.xfer_defer_wait = cdns_xfer_defer_wait,
+	.set_bus_conf = cdns_bus_conf,
+	.pre_bank_switch = intelsdw_pre_bank_switch,
+	.post_bank_switch = intelsdw_post_bank_switch,
+	.dpn_set_port_params = cdns_port_params,
+	.dpn_set_transport_params = cdns_transport_params,
+	.dpn_port_enable_ch = cdns_port_enable,
 };
 
 /*
@@ -359,6 +446,7 @@ intelsdw_startup(struct intelsdw_softc *sc)
 
 	if (sc->started || sc->bus.prop.hw_disabled)
 		return (0);
+	sdw_bus_reset_params(&sc->bus);
 	error = intelsdw_link_power_up(sc);
 	if (error != 0)
 		return (error);
@@ -510,6 +598,8 @@ intelsdw_attach(device_t dev)
 		    sc->bus.prop.default_row * sc->bus.prop.default_col /
 		    SDW_DOUBLE_RATE_FACTOR;
 	sdw_bus_init(&sc->bus, dev, sc->link, &intelsdw_ops);
+	/* Hardware sync for every stream (hw_sync_min_links = 1). */
+	sc->bus.multi_link = true;
 
 	n = sdw_acpi_add_slaves(sc->sof->dev, &sc->bus);
 	device_printf(dev, "IP clock %u Hz, bus %u Hz, frame %ux%u at %u Hz, "

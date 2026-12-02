@@ -217,6 +217,7 @@ struct sof_softc {
 	uint32_t		 sdw_declared;	/* links ACPI declares */
 	int			 sdw_enable;	/* hw.sof.sdw */
 	char			 sdw_cycle_result[160];
+	char			 sdw_stream_result[512];
 
 	/* Counters, exported read-only. */
 	uint64_t		 cnt_intr;	/* filter claimed (GIS set) */
@@ -375,6 +376,23 @@ int	sof_pcm_close(struct sof_softc *, int);
 
 /* sof_sdw.c: the SoundWire links of the controller. */
 struct intelsdw_softc;
+struct sdw_stream;
+
+/* One SoundWire DAI link of the machine. */
+struct sof_sdw_dai {
+	const char	*name;
+	int		 dir;		/* SDW_DATA_DIR_* */
+	uint32_t	 links;		/* bit per link */
+	int		 pdi;		/* PDI = master port = ALH DAI id */
+	uint16_t	 mfg;		/* the peripheral on each link */
+	uint16_t	 part;
+	int		 port;		/* its data port */
+	int		 ch;		/* channels per link */
+};
+extern const struct sof_sdw_dai sof_sdw_dais[];
+extern const int sof_sdw_ndais;
+int	sof_sdw_stream_open(struct sof_softc *, const struct sof_sdw_dai *,
+	    struct sdw_stream *, int[4]);
 void	sof_sdw_attach(struct sof_softc *);
 void	sof_sdw_start(struct sof_softc *);
 void	sof_sdw_stop(struct sof_softc *);
