@@ -332,6 +332,7 @@ sof_sdw_attach(struct sof_softc *sc)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
 	    "sdw_cycle_result", CTLFLAG_RD, sc->sdw_cycle_result, 0,
 	    "Result of the last sdw_cycle");
+	sof_mach_attach(sc);
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx,
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
 	    "sdw_stream_test", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
