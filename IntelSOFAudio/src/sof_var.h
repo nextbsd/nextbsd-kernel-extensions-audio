@@ -218,6 +218,7 @@ struct sof_softc {
 	int			 sdw_enable;	/* hw.sof.sdw */
 	char			 sdw_cycle_result[160];
 	char			 sdw_stream_result[512];
+	char			 spk_test_result[768];
 
 	/* Counters, exported read-only. */
 	uint64_t		 cnt_intr;	/* filter claimed (GIS set) */
@@ -390,6 +391,16 @@ struct sof_sdw_dai {
 	int		 ch;		/* channels per link */
 };
 extern const struct sof_sdw_dai sof_sdw_dais[];
+
+/* sof_machine.c: a DAI link's stream end to end (T13). */
+struct sof_mach_stream;
+int	sof_mach_open(struct sof_softc *, struct sof_mach_stream *,
+	    const struct sof_sdw_dai *, int, uint32_t, uint32_t, uint32_t,
+	    uint32_t);
+int	sof_mach_start(struct sof_softc *, struct sof_mach_stream *);
+int	sof_mach_stop(struct sof_softc *, struct sof_mach_stream *);
+int	sof_mach_close(struct sof_softc *, struct sof_mach_stream *);
+void	sof_mach_attach(struct sof_softc *);
 extern const int sof_sdw_ndais;
 int	sof_sdw_stream_open(struct sof_softc *, const struct sof_sdw_dai *,
 	    struct sdw_stream *, int[4]);
