@@ -27,8 +27,7 @@
 
 /*
  * A minimal regmap for SoundWire peripherals (E39 T10), written from the
- * MIPI SoundWire 1.2 and SDCA 1.0 specifications. Linux's regmap-sdw and
- * regmap-sdw-mbq are GPL-only and were not used.
+ * MIPI SoundWire 1.2 and SDCA 1.0 specifications.
  *
  * - Registers are 8 bits wide with 32-bit addresses. Addresses at or
  *   above 0x8000 are reached through SCP_AddrPage1/2, which sdw_bus.c

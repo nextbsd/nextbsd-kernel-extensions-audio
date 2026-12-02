@@ -26,11 +26,24 @@
  */
 
 /*
- * rt714: the Realtek RT714 SoundWire microphone codec (E39 T12), written
- * from the MIPI SDCA specification only: the part is driven through its
- * standard SDCA controls, which were mapped on the XPS 13 9320 with the
- * regmap. Linux's rt715-sdca driver is GPL-only and was not used, and no
- * vendor-specific registers are written.
+ * rt714: the Realtek RT714 SoundWire microphone codec (E39 T12). Power,
+ * clocks and gain go through the part's standard SDCA controls, which were
+ * mapped on the XPS 13 9320 with the regmap; the DMIC routing goes through
+ * the vendor registers below.
+ *
+ * SDCA alone leaves the ADCs on the (unconnected) analog inputs, and port
+ * 6 then carries white noise at about -79 dBFS. Four vendor registers,
+ * read and written through MBQ as (nid << 20) | reg, route the DMICs:
+ *   0x2000000  product number; bits 3:0 are the hardware revision;
+ *   0x2000036  bits 6,4,2 (+ bit 0 on revision 1) turn GPIO 4/5/6 into
+ *              the DMIC3/DMIC4 clock and data pins; 0x2000037 bit 6 too
+ *              on revision 1;
+ *   0x2000044  bit 0 triggers DFLL calibration (self-clearing);
+ *   0x2000039  SoundWire input select: 0xa500 puts ADC 09/08 on port 6;
+ *   0x6100000  ADC input muxes, 4 bits each: ADC 22 (bits 15:12, feeds
+ *              ADC 09) and ADC 23 (bits 11:8, feeds ADC 08); 6 = DMIC3,
+ *              7 = DMIC4. The laptop's two microphones are DMIC3/DMIC4, as
+ *              in alsa-ucm-conf's rt715-sdca init.
  *
  * The microphone function is function 2. Its controls used here:
  *   power domain entities 0x11, 0x18, 0x23 and 0x36: REQUESTED_PS (0x01)
@@ -62,6 +75,17 @@
 #define	SDCA_PS0			0
 #define	SDCA_PS3			3
 #define	SDCA_RATE_48K			0x09
+
+#define	RT714_VREG(nid, reg)		(((uint32_t)(nid) << 20) | (reg))
+#define	RT714_PRODUCT_NUM		RT714_VREG(0x20, 0x00)
+#define	RT714_AD_FUNC_EN		RT714_VREG(0x20, 0x36)
+#define	RT714_REV_1			RT714_VREG(0x20, 0x37)
+#define	RT714_SDW_INPUT_SEL		RT714_VREG(0x20, 0x39)
+#define	RT714_DFLL_VAD			RT714_VREG(0x20, 0x44)
+#define	RT714_ADC_MUX			RT714_VREG(0x61, 0x00)
+#define	RT714_SDW_INPUT_PORT6		0xa500
+#define	RT714_MUX_DMIC3			6
+#define	RT714_MUX_DMIC4			7
 
 static const uint8_t rt714_pde[] = { 0x11, 0x18, 0x23, 0x36 };
 static const uint8_t rt714_fu[] = { 0x02, 0x06, 0x0a };
@@ -129,6 +153,48 @@ rt714_set_power(struct rt714_softc *sc, uint8_t ps)
 }
 
 static int
+rt714_vreg_update(struct rt714_softc *sc, uint32_t reg, uint32_t mask,
+    uint32_t val)
+{
+	uint32_t v;
+	int error;
+
+	error = sdw_regmap_mbq_read(sc->s, reg, 2, &v);
+	if (error == 0 && (v & mask) != val)
+		error = sdw_regmap_mbq_write(sc->s, reg, 2, (v & ~mask) | val);
+	return (error);
+}
+
+/* DMIC3/DMIC4 through ADC 09/08 onto source port 6 (see the top). */
+static int
+rt714_route_dmics(struct rt714_softc *sc)
+{
+	uint32_t rev;
+	int error;
+
+	error = sdw_regmap_mbq_read(sc->s, RT714_PRODUCT_NUM, 2, &rev);
+	if (error != 0)
+		return (error);
+	rev &= 0xf;
+	if (rev == 0)
+		error = rt714_vreg_update(sc, RT714_AD_FUNC_EN, 0x54, 0x54);
+	else {
+		error = rt714_vreg_update(sc, RT714_AD_FUNC_EN, 0x55, 0x55);
+		if (error == 0)
+			error = rt714_vreg_update(sc, RT714_REV_1, 0x40, 0x40);
+	}
+	if (error == 0)
+		error = rt714_vreg_update(sc, RT714_DFLL_VAD, 0x1, 0x1);
+	if (error == 0)
+		error = sdw_regmap_mbq_write(sc->s, RT714_SDW_INPUT_SEL, 2,
+		    RT714_SDW_INPUT_PORT6);
+	if (error == 0)
+		error = rt714_vreg_update(sc, RT714_ADC_MUX, 0xff00,
+		    RT714_MUX_DMIC3 << 12 | RT714_MUX_DMIC4 << 8);
+	return (error);
+}
+
+static int
 rt714_mute(device_t dev, bool mute)
 {
 	struct rt714_softc *sc = device_get_softc(dev);
@@ -147,7 +213,10 @@ rt714_mute(device_t dev, bool mute)
 	return (0);
 }
 
-/* 48 kHz, gain set, power domains to PS0, then unmuted: capture is safe. */
+/*
+ * DMICs routed, 48 kHz, gain set, power domains to PS0, then unmuted:
+ * capture is safe.
+ */
 static int
 rt714_prepare(device_t dev)
 {
@@ -156,7 +225,7 @@ rt714_prepare(device_t dev)
 	uint32_t vol;
 	int ch, error;
 
-	error = 0;
+	error = rt714_route_dmics(sc);
 	for (i = 0; i < nitems(rt714_cs) && error == 0; i++)
 		error = rt714_write(sc, rt714_cs[i], SDCA_CTL_SAMPLE_FREQ_INDEX,
 		    0, SDCA_RATE_48K);
