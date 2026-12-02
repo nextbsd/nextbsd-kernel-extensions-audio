@@ -407,7 +407,9 @@ int	sof_mach_stop(struct sof_softc *, struct sof_mach_stream *);
 int	sof_mach_close(struct sof_softc *, struct sof_mach_stream *);
 void	sof_mach_attach(struct sof_softc *);
 size_t	sof_mach_stream_size(void);
+const struct sof_sdw_dai *sof_mach_mic_dai(void);
 uint32_t sof_pcm_dpib(struct sof_softc *, int);
+void	sof_pcm_snapshot(struct sof_softc *, int);
 extern const int sof_sdw_ndais;
 int	sof_sdw_stream_open(struct sof_softc *, const struct sof_sdw_dai *,
 	    struct sdw_stream *, int[4]);

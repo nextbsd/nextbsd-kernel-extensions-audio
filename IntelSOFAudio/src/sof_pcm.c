@@ -874,6 +874,25 @@ sof_sysctl_pcm_test(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/* Keep slot's buffer as it is now for dev.sof.N.pcm_capture. */
+void
+sof_pcm_snapshot(struct sof_softc *sc, int slot)
+{
+	struct sof_pcm *c = &sc->pcm[slot];
+	uint8_t *snap;
+	size_t len;
+
+	len = c->bufsize;
+	snap = malloc(len, M_SOFPCM, M_WAITOK);
+	bus_dmamap_sync(c->buf.tag, c->buf.map, BUS_DMASYNC_POSTREAD);
+	memcpy(snap, c->buf.vaddr, len);
+	SOF_LOCK(sc);
+	free(sc->pcm_snap, M_SOFPCM);
+	sc->pcm_snap = snap;
+	sc->pcm_snap_len = len;
+	SOF_UNLOCK(sc);
+}
+
 /* The capture buffer of the last tone test, raw S32_LE stereo. */
 static int
 sof_sysctl_pcm_capture(SYSCTL_HANDLER_ARGS)
