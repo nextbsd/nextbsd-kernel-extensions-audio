@@ -75,6 +75,7 @@ struct sof_pcm {
 	bool			 open;		/* buffers allocated */
 	bool			 prepared;	/* descriptor set, PCM_PARAMS sent */
 	bool			 running;
+	bool			 paused;
 	uint32_t		 tidx;		/* PCM index in the topology */
 	uint32_t		 dir;		/* SOF_IPC_STREAM_* */
 	uint32_t		 comp_id;	/* the host component */
@@ -360,6 +361,7 @@ int	sof_pcm_open(struct sof_softc *, int, uint32_t, uint32_t, uint32_t,
 	    uint32_t, uint32_t);
 int	sof_pcm_start(struct sof_softc *, int);
 int	sof_pcm_stop(struct sof_softc *, int);
+int	sof_pcm_pause(struct sof_softc *, int, bool);
 int	sof_pcm_close(struct sof_softc *, int);
 
 /* sof_pci.c */

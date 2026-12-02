@@ -46,6 +46,7 @@
  *   "tone <s>"   a 1 kHz tone out, the loopback in, for <s> seconds; the
  *                captured buffer is then in dev.sof.N.pcm_capture
  *   "cycle <n>"  <n> start/stop cycles of both streams
+ *   "pause <n>"  <n> pause/release cycles of both streams while they run
  */
 
 #include <sys/param.h>
@@ -381,11 +382,31 @@ sof_pcm_stop(struct sof_softc *sc, int slot)
 	SOF_LOCK(sc);
 	e = sof_stream_stop(sc, p->index);
 	SOF_UNLOCK(sc);
-	p->running = false;
+	p->running = p->paused = false;
 	if (error == 0)
 		error = e;
 	e = sof_pcm_unprepare(sc, p);
 	return (error != 0 ? error : e);
+}
+
+/*
+ * PAUSE_PUSH / PAUSE_RELEASE: only the IPC. With the DSP in the path the
+ * host DMA keeps running (hda_dsp_stream_trigger() leaves it alone).
+ */
+int
+sof_pcm_pause(struct sof_softc *sc, int slot, bool pause)
+{
+	struct sof_pcm *p = &sc->pcm[slot];
+	int error;
+
+	sx_assert(&sc->pcm_sx, SA_XLOCKED);
+	if (!p->open || !p->running || p->paused == pause)
+		return (p->running ? 0 : ENXIO);
+	error = sof_pcm_stream_msg(sc, p, pause ? SOF_IPC_STREAM_TRIG_PAUSE :
+	    SOF_IPC_STREAM_TRIG_RELEASE);
+	if (error == 0)
+		p->paused = pause;
+	return (error);
 }
 
 int
@@ -738,6 +759,59 @@ sof_pcm_test_cycle(struct sof_softc *sc, int n, struct sbuf *sb)
 	return (error);
 }
 
+/*
+ * Pause and release both streams `n' times while they run: positions must
+ * stop while paused (at most one already in flight) and come back after.
+ */
+static int
+sof_pcm_test_pause(struct sof_softc *sc, int n, struct sbuf *sb)
+{
+	uint64_t err0, before[2];
+	int error, i, j, ok, moved, stuck;
+
+	error = sof_pcm_test_open(sc);
+	if (error != 0)
+		return (error);
+	err0 = sc->cnt_ipc_error + sc->cnt_ipc_timeout;
+	ok = moved = stuck = 0;
+	error = sof_pcm_test_start(sc);
+	for (i = 0; error == 0 && i < n; i++) {
+		for (j = 0; j < 2; j++)
+			if ((error = sof_pcm_pause(sc, j, true)) != 0)
+				break;
+		if (error != 0)
+			break;
+		/* Let a message in flight land, then watch for 200 ms. */
+		pause_sbt("sofpaus", 40 * SBT_1MS, 0, 0);
+		before[0] = sc->pcm[0].nposn;
+		before[1] = sc->pcm[1].nposn;
+		pause_sbt("sofpaus", 200 * SBT_1MS, 0, 0);
+		if (sc->pcm[0].nposn != before[0] ||
+		    sc->pcm[1].nposn != before[1])
+			moved++;
+		for (j = 1; j >= 0; j--)
+			if ((error = sof_pcm_pause(sc, j, false)) != 0)
+				break;
+		if (error != 0)
+			break;
+		if (sof_pcm_wait_posn(sc, 0, 2, 500) != 0 ||
+		    sof_pcm_wait_posn(sc, 1, 2, 500) != 0)
+			stuck++;
+		ok++;
+	}
+	(void)sof_pcm_test_stop(sc);
+	sbuf_printf(sb, "pause %d: %d pause/release cycles done, positions "
+	    "moved while paused %d times, did not resume %d times, %ju IPC "
+	    "errors or timeouts, %u + %u xruns", n, ok, moved, stuck,
+	    (uintmax_t)(sc->cnt_ipc_error + sc->cnt_ipc_timeout - err0),
+	    sc->pcm[0].xruns, sc->pcm[1].xruns);
+	(void)sof_pcm_close(sc, 0);
+	(void)sof_pcm_close(sc, 1);
+	if (error == 0 && (moved != 0 || stuck != 0))
+		error = EIO;
+	return (error);
+}
+
 static int
 sof_sysctl_pcm_test(SYSCTL_HANDLER_ARGS)
 {
@@ -762,6 +836,8 @@ sof_sysctl_pcm_test(SYSCTL_HANDLER_ARGS)
 		error = sof_pcm_test_tone(sc, n, &sb);
 	else if (strcmp(cmd, "cycle") == 0)
 		error = sof_pcm_test_cycle(sc, n, &sb);
+	else if (strcmp(cmd, "pause") == 0)
+		error = sof_pcm_test_pause(sc, n, &sb);
 	else
 		error = EINVAL;
 	sx_xunlock(&sc->pcm_sx);
@@ -837,8 +913,8 @@ sof_pcm_attach(struct sof_softc *sc)
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx, kids, OID_AUTO, "pcm_test",
 	    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    sof_sysctl_pcm_test, "A",
-	    "Write \"tone <seconds>\" or \"cycle <n>\" to test the host "
-	    "streams on a loopback topology");
+	    "Write \"tone <seconds>\", \"cycle <n>\" or \"pause <n>\" to "
+	    "test the host streams on a loopback topology");
 	SYSCTL_ADD_STRING(&sc->sysctl_ctx, kids, OID_AUTO, "pcm_test_result",
 	    CTLFLAG_RD, sc->pcm_test_result, 0, "Result of the last pcm_test");
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx, kids, OID_AUTO, "pcm_capture",
