@@ -186,7 +186,7 @@ sof_ipc_glb_name(uint32_t cmd)
 }
 
 /* "GLB_TPLG_MSG: COMP_NEW", or just the global type. */
-static const char *
+const char *
 sof_ipc_cmd_name(uint32_t cmd, char *buf, size_t len)
 {
 	const struct sof_name *sub;
