@@ -1,5 +1,11 @@
 name: Build audio kexts
 on:
+  # A chain run: nextbsd-kernel sends kernel-updated to the kext repos after
+  # it publishes a new kernel SDK, so the kexts are rebuilt for that kernel
+  # (nextbsd-pkg refuses kexts built for another). A manual run on main does
+  # the same.
+  repository_dispatch:
+    types: [kernel-updated]
   push:
     branches: [main]
     paths:
@@ -11,6 +17,7 @@ on:
       - 'common/**'
       - 'tests/**'
       - 'firmware/**'
+      - 'data/**'
   pull_request:
     paths:
       - '.github/workflows/build.yml'
@@ -21,6 +28,7 @@ on:
       - 'common/**'
       - 'tests/**'
       - 'firmware/**'
+      - 'data/**'
   workflow_dispatch:
 
 concurrency:
@@ -31,8 +39,10 @@ jobs:
   # Each top-level directory with a kext.env is one kext, built from its own
   # Makefile against the kernel SDK from nextbsd-kernel's `continuous`
   # release, the way nextbsd-kernel-extensions builds its local kexts. The
-  # audio DSP hardware is x86 only, so this is amd64 only. Build and check;
-  # packaging and publishing are T21 (#3).
+  # audio DSP hardware is x86 only, so this is amd64 only. The kexts are
+  # packaged as nextbsd-kernel-extensions-graphics packages its own, and a
+  # main build publishes them to the `continuous` release, which nextbsd-pkg
+  # packages as NextBSD-kernel-extensions-audio.
   kexts:
     name: kexts (amd64)
     runs-on: ubuntu-24.04
@@ -52,6 +62,7 @@ jobs:
       - name: Kernel SDK
         env:
           GH_TOKEN: ${{ github.token }}
+          DISPATCHED_SHA: ${{ github.event.client_payload.sha }}
         run: nbka/tools/fetch-kernel-sdk.sh amd64
 
       - name: Host build tools
@@ -74,30 +85,80 @@ jobs:
               buildenv BUILDENV_SHELL="make -C $d -j$(nproc) SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj")
           done
 
-      - name: Wrap each module in a bundle
+      # IntelSOFAudio.kext holds the whole driver: sof(4), the SoundWire bus
+      # and Intel master, the RT1316/RT714 codecs and pcm(4). Its personality
+      # comes from MODULE_PNP_INFO (sof_pnp[]). MODULE_DEPEND names firmware
+      # and sound, both in the kernel, so it has no OSBundleLibraries. The
+      # firmware the driver loads goes in Contents/Resources/firmware with
+      # sof-bin's LICENCE.Intel (firmware/README.md); the topologies are
+      # compiled in.
+      - name: Wrap IntelSOFAudio.kext
         run: |
-          set -e
-          mkdir -p kexts
-          for env in nbka/*/kext.env; do
-            d=$(dirname "$env")
-            name=$(basename "$d")
-            ko=$(sed -n 's/^KEXT_KO=//p' "$env")
-            # buildenv may put objects under /usr/obj instead of beside the source.
-            path=$(find "$d" /usr/obj -type f -name "$ko" -path "*/$name/*" 2>/dev/null | head -1)
-            [ -n "$path" ] || { echo "::error::$name: $ko was not built"; exit 1; }
-            # The firmware the driver loads, with sof-bin's LICENCE.Intel
-            # (firmware/README.md); the topologies are compiled in.
-            fw=/tmp/fw-$name; mkdir -p "$fw/intel"
-            cp -R nbka/firmware/intel/sof "$fw/intel/"
-            cp nbka/firmware/intel/LICENCE.Intel "$fw/intel/"
-            sh nbka/tools/mkkext.sh "$d" "$path" kexts "$(cat /tmp/kernel-build-id/KERNEL-ABI-VERSION)" "$fw"
-            test -f "kexts/$name.kext/Contents/Resources/firmware/intel/sof/sof-adl.ri"
-          done
+          set -eu
+          d=nbka/IntelSOFAudio
+          . "$d/kext.env"
+          # buildenv may put objects under /usr/obj instead of beside the source.
+          path=$(find "$d" /usr/obj -type f -name "$KEXT_KO" -path "*/IntelSOFAudio/*" 2>/dev/null | head -1)
+          [ -n "$path" ] || { echo "::error::$KEXT_KO was not built"; exit 1; }
+          fw=/tmp/fw; mkdir -p "$fw/intel"
+          cp -R nbka/firmware/intel/sof "$fw/intel/"
+          cp nbka/firmware/intel/LICENCE.Intel "$fw/intel/"
+          mkdir -p kexts pers
+          sh nbka/tools/gen-sof-personalities.sh "$d/src/sof_pci.c" "$KEXT_ID" "$KEXT_NAME" \
+            > "pers/$KEXT_NAME.iokitpersonalities"
+          sh nbka/tools/ko2kext.sh -o kexts -p "pers/$KEXT_NAME.iokitpersonalities" -f "$fw" \
+            "$path" "$KEXT_NAME" "$KEXT_ID"
+
+      # NBSDKernelABIVersion and NBSDKernelBuildID from the kernel SDK, which
+      # nextbsd-pkg's build gate and OSKext compare with the kernel.
+      - name: Stamp the kernel ABI version
+        run: python3 nbka/tools/stamp-kernel-abi.py "$KERNEL_ABI_VERSION" "$KERNEL_BUILD_ID" kexts
+
+      - name: Tag OSBundleRequired by role
+        run: python3 nbka/tools/set-osbundlerequired.py nbka/data/osbundlerequired.tsv kexts
+
+      - name: Validate the bundle
+        run: |
+          python3 - kexts "$KERNEL_BUILD_ID" "$KERNEL_ABI_VERSION" <<'PY'
+          import os, plistlib, sys
+          out, build_id, abi = sys.argv[1:4]
+          kexts = sorted(n for n in os.listdir(out))
+          assert kexts == ["IntelSOFAudio.kext"], kexts
+          k = f"{out}/IntelSOFAudio.kext/Contents"
+          d = plistlib.load(open(f"{k}/Info.plist", "rb"))
+          assert d["CFBundleIdentifier"] == "org.nextbsd.driver.IntelSOFAudio", d["CFBundleIdentifier"]
+          assert d["CFBundleExecutable"] == "IntelSOFAudio"
+          assert os.path.isfile(f"{k}/MacOS/IntelSOFAudio")
+          p = d["IOKitPersonalities"]["IntelSOFAudio"]
+          assert p["IOProviderClass"] == "IOPCIDevice"
+          assert "0x51c88086" in p["IOPCIPrimaryMatch"].split(), p["IOPCIPrimaryMatch"]
+          assert d["NBSDKernelBuildID"] == build_id and d["NBSDKernelABIVersion"] == abi
+          assert "OSBundleRequired" not in d
+          fw = sorted(os.path.relpath(os.path.join(r, f), f"{k}/Resources/firmware")
+                      for r, _, fs in os.walk(f"{k}/Resources/firmware") for f in fs)
+          assert fw == ["intel/LICENCE.Intel", "intel/sof/sof-adl.ldc", "intel/sof/sof-adl.ri"], fw
+          print(f"IntelSOFAudio.kext OK: match {p['IOPCIPrimaryMatch']}, kernel {build_id} (ABI {abi}), firmware {fw}")
+          PY
 
       # Every undefined symbol must be one the kernel exports, or kldload
       # fails with ENOEXEC.
       - name: Check every kext resolves
         run: python3 nbka/tools/check-kext-symbols.py "$KERNEL_SDK/kernel.symbols" kexts
+
+      # Kept out of the kext tarball, which is unpacked straight into
+      # /System/Library/Extensions; published as its own asset.
+      - name: Record what this build was built against
+        run: |
+          mkdir -p build-info
+          {
+            echo "audio_commit=$GITHUB_SHA"
+            echo "kernel_commit=$KERNEL_COMMIT"
+            echo "kernel_version=$KERNEL_VERSION"
+            echo "kernel_abi_version=$KERNEL_ABI_VERSION"
+            echo "kernel_build_id=$KERNEL_BUILD_ID"
+            echo "sof_bin=v2.2.6"
+          } > build-info/BUILD-INFO
+          cat build-info/BUILD-INFO
 
       - name: Upload
         uses: actions/upload-artifact@v4
@@ -105,3 +166,81 @@ jobs:
           name: audio-kexts-amd64
           path: kexts
           if-no-files-found: error
+
+      - name: Upload BUILD-INFO
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-build-info
+          path: build-info/BUILD-INFO
+          if-no-files-found: error
+
+  publish:
+    name: publish continuous
+    needs: kexts
+    # Never on pull requests: only main pushes, kernel-updated dispatches and
+    # manual runs on main refresh `continuous`.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the kexts
+        uses: actions/download-artifact@v4
+        with:
+          name: audio-kexts-amd64
+          path: kexts
+
+      - name: Download BUILD-INFO
+        uses: actions/download-artifact@v4
+        with:
+          name: audio-build-info
+          path: build-info
+
+      - name: Package the amd64 asset
+        run: |
+          set -eu
+          test -d kexts/IntelSOFAudio.kext || { echo "FAIL: no IntelSOFAudio.kext to publish" >&2; exit 1; }
+          # Only bundles at the top level: the tarball is unpacked straight
+          # into /System/Library/Extensions.
+          stray=$(find kexts -mindepth 1 -maxdepth 1 ! -name '*.kext')
+          [ -z "$stray" ] || { echo "FAIL: non-bundle entries would land in /System/Library/Extensions: $stray" >&2; exit 1; }
+          # upload-artifact drops the executable bit.
+          chmod 0555 kexts/*.kext/Contents/MacOS/*
+          mkdir -p out
+          tar -C kexts -czf out/audio-kexts-amd64.tar.gz .
+          cp build-info/BUILD-INFO out/audio-kexts-amd64.BUILD-INFO
+          echo "==> audio-kexts-amd64.tar.gz: $(du -sh out/audio-kexts-amd64.tar.gz | cut -f1)"
+          {
+            echo "BUILD_INFO<<EOF"
+            cat build-info/BUILD-INFO
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      # Stable asset names, so each publish overwrites in place.
+      - name: Publish to continuous release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: continuous
+          name: Continuous audio kexts build (amd64)
+          body: |
+            Rolling audio kext build, refreshed on every successful `main` build and on manual runs.
+
+            `audio-kexts-amd64.tar.gz`: IntelSOFAudio.kext (Intel SOF DSP, SoundWire, RT1316/RT714,
+            pcm(4); sof-bin firmware in Contents/Resources/firmware), installed into
+            /System/Library/Extensions. amd64 only. Its Info.plist carries NBSDKernelABIVersion and
+            NBSDKernelBuildID, the kernel it was built for.
+            `audio-kexts-amd64.BUILD-INFO`: what this build was built against.
+
+            Built against:
+            ```
+            ${{ env.BUILD_INFO }}
+            ```
+
+            Build log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Commit: ${{ github.sha }}
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          files: |
+            out/audio-kexts-amd64.tar.gz
+            out/audio-kexts-amd64.BUILD-INFO
+          fail_on_unmatched_files: true

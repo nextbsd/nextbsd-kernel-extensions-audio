@@ -1,0 +1,5 @@
+# OSBundleRequired per audio kext, by role, as Mac OS X 10.9.5 tags its own
+# (nextbsd-kernel-extensions#4): its audio kexts (AppleHDA and its family)
+# carry no key, so this table lists none. tools/set-osbundlerequired.py
+# applies it, removing the key from every kext not listed.
+kext	required
