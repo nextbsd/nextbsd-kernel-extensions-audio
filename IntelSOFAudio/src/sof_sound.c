@@ -26,9 +26,10 @@
  */
 
 /*
- * pcm(4) on the SOF speaker link (E39 T14): /dev/dspN for the XPS 13 9320's
- * speakers. One playback channel, 48 kHz, S16_LE/S24_LE/S32_LE stereo; the
- * sound(4) feeders convert other rates and formats.
+ * pcm(4) on the SOF SoundWire links (E39 T14): /dev/dspN for the XPS 13
+ * 9320's speakers and microphones. One playback and one capture channel,
+ * 48 kHz, S16_LE/S24_LE/S32_LE stereo; the sound(4) feeders convert other
+ * rates and formats.
  *
  * sound(4)'s DMA buffer is the host stream's buffer (sof_pcm.c). sound(4)
  * calls the channel methods with its channel lock held, so a trigger only
@@ -65,7 +66,8 @@
 
 #include "channel_if.h"
 
-#define	SOFSND_SLOT		2	/* sof_pcm slot of the channel */
+#define	SOFSND_PLAY_SLOT	2	/* sof_pcm slots of the channels */
+#define	SOFSND_REC_SLOT		3
 #define	SOFSND_BUFSZ		65536
 #define	SOFSND_BLK_MIN		1024
 #define	SOFSND_BLKCNT_DEF	4
@@ -80,6 +82,10 @@ static struct pcmchan_caps sofsnd_caps = { 48000, 48000, sofsnd_fmts, 0 };
 
 struct sofsnd_chan {
 	struct sofsnd_softc	*sc;
+	int			 dir;		/* PCMDIR_* */
+	int			 slot;
+	void			*ms;		/* struct sof_mach_stream */
+	struct sof_dma		 dma;		/* the buffer sound(4) uses */
 	struct snd_dbuf		*b;
 	struct pcm_channel	*c;
 	uint32_t		 fmt;
@@ -99,8 +105,7 @@ struct sofsnd_softc {
 	struct sof_softc	*sof;
 	struct mtx		 mtx;		/* want_run */
 	struct sofsnd_chan	 play;
-	void			*ms;		/* struct sof_mach_stream */
-	struct sof_dma		 dma;		/* the buffer sound(4) fills */
+	struct sofsnd_chan	 rec;
 };
 
 /* The firmware's position message (interrupt thread): a block is done. */
@@ -135,15 +140,16 @@ sofsnd_frame_fmt(uint32_t fmt)
 	}
 }
 
-/* Start or stop the speaker stream to match the last trigger. */
+/* Start or stop the channel's DAI link to match the last trigger. */
 static void
 sofsnd_run_task(void *arg, int pending __unused)
 {
 	struct sofsnd_chan *ch = arg;
 	struct sofsnd_softc *sc = ch->sc;
 	struct sof_softc *sof = sc->sof;
+	const struct sof_sdw_dai *dai;
 	struct sof_pcm *p;
-	uint32_t tidx, i;
+	uint32_t tidx, i, dir;
 	bool want;
 	int error;
 
@@ -152,12 +158,15 @@ sofsnd_run_task(void *arg, int pending __unused)
 	mtx_unlock(&sc->mtx);
 	if (want == ch->running)
 		return;
+	dir = ch->dir == PCMDIR_PLAY ? SOF_IPC_STREAM_PLAYBACK :
+	    SOF_IPC_STREAM_CAPTURE;
+	dai = ch->dir == PCMDIR_PLAY ? &sof_sdw_dais[0] : sof_mach_mic_dai();
 	sx_xlock(&sof->pcm_sx);
 	if (want) {
 		error = ENOENT;
 		tidx = 0;
 		for (i = 0; sof->tplg != NULL && i < sof->tplg->npcms; i++)
-			if (sof->tplg->pcms[i].dir == SOF_IPC_STREAM_PLAYBACK) {
+			if (sof->tplg->pcms[i].dir == dir) {
 				tidx = i;
 				error = 0;
 				break;
@@ -165,32 +174,33 @@ sofsnd_run_task(void *arg, int pending __unused)
 		if (error == 0 && sof->fw_state != SOF_FW_READY)
 			error = ENXIO;
 		if (error == 0) {
-			sof->pcm_ext_buf = &sc->dma;
-			error = sof_mach_open(sof, sc->ms, &sof_sdw_dais[0],
-			    SOFSND_SLOT, tidx, sofsnd_frame_fmt(ch->fmt),
-			    ch->blksz * ch->blkcnt, ch->blksz);
+			sof->pcm_ext_buf = &ch->dma;
+			error = sof_mach_open(sof, ch->ms, dai, ch->slot, tidx,
+			    sofsnd_frame_fmt(ch->fmt), ch->blksz * ch->blkcnt,
+			    ch->blksz);
 			sof->pcm_ext_buf = NULL;
 		}
 		if (error == 0) {
-			p = &sof->pcm[SOFSND_SLOT];
+			p = &sof->pcm[ch->slot];
 			p->period_cb = sofsnd_period;
 			p->period_arg = ch;
 			ch->running = true;
-			error = sof_mach_start(sof, sc->ms);
+			error = sof_mach_start(sof, ch->ms);
 			if (error != 0) {
 				ch->running = false;
-				(void)sof_mach_close(sof, sc->ms);
+				(void)sof_mach_close(sof, ch->ms);
 			}
 		}
 		if (error != 0) {
 			ch->failures++;
-			device_printf(sc->dev, "playback start failed: %d\n",
+			device_printf(sc->dev, "%s start failed: %d\n",
+			    ch->dir == PCMDIR_PLAY ? "playback" : "capture",
 			    error);
 		} else
 			ch->starts++;
 	} else {
 		ch->running = false;
-		(void)sof_mach_close(sof, sc->ms);
+		(void)sof_mach_close(sof, ch->ms);
 	}
 	sx_xunlock(&sof->pcm_sx);
 	/* A trigger may have come in meanwhile. */
@@ -205,14 +215,12 @@ sofsnd_chan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
     struct pcm_channel *c, int dir)
 {
 	struct sofsnd_softc *sc = devinfo;
-	struct sofsnd_chan *ch = &sc->play;
+	struct sofsnd_chan *ch;
 	int error;
 
-	if (dir != PCMDIR_PLAY) {
-		device_printf(sc->dev, "no channel for direction %d\n", dir);
-		return (NULL);
-	}
+	ch = dir == PCMDIR_PLAY ? &sc->play : &sc->rec;
 	ch->sc = sc;
+	ch->dir = dir;
 	ch->b = b;
 	ch->c = c;
 	ch->fmt = SND_FORMAT(AFMT_S16_LE, 2, 0);
@@ -224,7 +232,7 @@ sofsnd_chan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
 	 * The buffer allocated at attach (one contiguous segment, as the
 	 * BDL builder needs, anywhere the controller can reach).
 	 */
-	error = sndbuf_setup(b, sc->dma.vaddr, SOFSND_BUFSZ);
+	error = sndbuf_setup(b, ch->dma.vaddr, SOFSND_BUFSZ);
 	if (error != 0) {
 		device_printf(sc->dev, "sndbuf_setup failed: %d\n", error);
 		return (NULL);
@@ -315,7 +323,7 @@ sofsnd_chan_getptr(kobj_t obj, void *data)
 
 	if (!ch->running)
 		return (0);
-	ptr = sof_pcm_dpib(ch->sc->sof, SOFSND_SLOT);
+	ptr = sof_pcm_dpib(ch->sc->sof, ch->slot);
 	return (ptr - ptr % ch->b->align);
 }
 
@@ -345,6 +353,33 @@ sofsnd_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
+static void
+sofsnd_chan_free(struct sofsnd_chan *ch)
+{
+	sof_dma_free(&ch->dma);
+	free(ch->ms, M_DEVBUF);
+	ch->ms = NULL;
+}
+
+static int
+sofsnd_chan_alloc(struct sofsnd_softc *sc, struct sofsnd_chan *ch, int slot)
+{
+	ch->slot = slot;
+	ch->ms = malloc(sof_mach_stream_size(), M_DEVBUF, M_WAITOK | M_ZERO);
+	if (sof_dma_alloc(sc->sof, &ch->dma, SOFSND_BUFSZ) != 0) {
+		device_printf(sc->dev, "no %d-byte DMA buffer\n",
+		    SOFSND_BUFSZ);
+		sofsnd_chan_free(ch);
+		return (ENOMEM);
+	}
+	return (0);
+}
+
+#define	SOFSND_COUNTER(dev, ch, name, field, desc)			\
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),			\
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,	\
+	    name, CTLFLAG_RD, &(ch)->field, 0, desc)
+
 static int
 sofsnd_attach(device_t dev)
 {
@@ -354,42 +389,54 @@ sofsnd_attach(device_t dev)
 	sc = malloc(sizeof(*sc), M_DEVBUF, M_WAITOK | M_ZERO);
 	sc->dev = dev;
 	sc->sof = device_get_softc(device_get_parent(dev));
-	sc->ms = malloc(sof_mach_stream_size(), M_DEVBUF, M_WAITOK | M_ZERO);
 	mtx_init(&sc->mtx, "sofsnd", NULL, MTX_DEF);
-	if (sof_dma_alloc(sc->sof, &sc->dma, SOFSND_BUFSZ) != 0) {
-		device_printf(dev, "no %d-byte DMA buffer\n", SOFSND_BUFSZ);
-		mtx_destroy(&sc->mtx);
-		free(sc->ms, M_DEVBUF);
-		free(sc, M_DEVBUF);
-		return (ENOMEM);
-	}
+	if (sofsnd_chan_alloc(sc, &sc->play, SOFSND_PLAY_SLOT) != 0 ||
+	    sofsnd_chan_alloc(sc, &sc->rec, SOFSND_REC_SLOT) != 0)
+		goto fail;
 	pcm_setflags(dev, pcm_getflags(dev) | SD_F_MPSAFE);
 	pcm_init(dev, sc);
 	pcm_addchan(dev, PCMDIR_PLAY, &sofsnd_chan_class, sc);
+	pcm_addchan(dev, PCMDIR_REC, &sofsnd_chan_class, sc);
 	snprintf(status, sizeof(status), "on %s (speakers: RT1316 x2 on "
-	    "SoundWire links 1+2)", device_get_nameunit(device_get_parent(
-	    dev)));
-	if (pcm_register(dev, status) != 0) {
-		sof_dma_free(&sc->dma);
-		mtx_destroy(&sc->mtx);
-		free(sc->ms, M_DEVBUF);
-		free(sc, M_DEVBUF);
-		return (ENXIO);
-	}
+	    "SoundWire links 1+2; microphones: RT714 on link 0)",
+	    device_get_nameunit(device_get_parent(dev)));
+	if (pcm_register(dev, status) != 0)
+		goto fail;
 	device_set_ivars(dev, sc);
-	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "sof_starts", CTLFLAG_RD, &sc->play.starts, 0,
+	SOFSND_COUNTER(dev, &sc->play, "sof_play_starts", starts,
 	    "Playback stream starts");
-	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "sof_failures", CTLFLAG_RD, &sc->play.failures, 0,
-	    "Playback stream starts that failed");
-	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "sof_periods", CTLFLAG_RD, &sc->play.periods, 0,
-	    "Blocks the DSP reported done");
+	SOFSND_COUNTER(dev, &sc->play, "sof_play_failures", failures,
+	    "Playback starts that failed");
+	SOFSND_COUNTER(dev, &sc->play, "sof_play_periods", periods,
+	    "Playback blocks the DSP reported done");
+	SOFSND_COUNTER(dev, &sc->rec, "sof_rec_starts", starts,
+	    "Capture stream starts");
+	SOFSND_COUNTER(dev, &sc->rec, "sof_rec_failures", failures,
+	    "Capture starts that failed");
+	SOFSND_COUNTER(dev, &sc->rec, "sof_rec_periods", periods,
+	    "Capture blocks the DSP reported done");
 	return (0);
+fail:
+	sofsnd_chan_free(&sc->play);
+	sofsnd_chan_free(&sc->rec);
+	mtx_destroy(&sc->mtx);
+	free(sc, M_DEVBUF);
+	return (ENXIO);
+}
+
+static void
+sofsnd_chan_stop(struct sofsnd_softc *sc, struct sofsnd_chan *ch)
+{
+	if (ch->ms == NULL)
+		return;
+	taskqueue_drain(taskqueue_thread, &ch->run_task);
+	taskqueue_drain(taskqueue_swi, &ch->intr_task);
+	if (ch->running) {
+		sx_xlock(&sc->sof->pcm_sx);
+		ch->running = false;
+		(void)sof_mach_close(sc->sof, ch->ms);
+		sx_xunlock(&sc->sof->pcm_sx);
+	}
 }
 
 static int
@@ -402,17 +449,11 @@ sofsnd_detach(device_t dev)
 	if (error != 0)
 		return (error);
 	if (sc != NULL) {
-		taskqueue_drain(taskqueue_thread, &sc->play.run_task);
-		taskqueue_drain(taskqueue_swi, &sc->play.intr_task);
-		if (sc->play.running) {
-			sx_xlock(&sc->sof->pcm_sx);
-			sc->play.running = false;
-			(void)sof_mach_close(sc->sof, sc->ms);
-			sx_xunlock(&sc->sof->pcm_sx);
-		}
-		sof_dma_free(&sc->dma);
+		sofsnd_chan_stop(sc, &sc->play);
+		sofsnd_chan_stop(sc, &sc->rec);
+		sofsnd_chan_free(&sc->play);
+		sofsnd_chan_free(&sc->rec);
 		mtx_destroy(&sc->mtx);
-		free(sc->ms, M_DEVBUF);
 		free(sc, M_DEVBUF);
 	}
 	return (0);
