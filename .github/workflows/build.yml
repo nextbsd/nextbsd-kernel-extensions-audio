@@ -10,6 +10,7 @@ on:
       - '*/src/**'
       - 'common/**'
       - 'tests/**'
+      - 'firmware/**'
   pull_request:
     paths:
       - '.github/workflows/build.yml'
@@ -19,6 +20,7 @@ on:
       - '*/src/**'
       - 'common/**'
       - 'tests/**'
+      - 'firmware/**'
   workflow_dispatch:
 
 concurrency:
@@ -83,7 +85,13 @@ jobs:
             # buildenv may put objects under /usr/obj instead of beside the source.
             path=$(find "$d" /usr/obj -type f -name "$ko" -path "*/$name/*" 2>/dev/null | head -1)
             [ -n "$path" ] || { echo "::error::$name: $ko was not built"; exit 1; }
-            sh nbka/tools/mkkext.sh "$d" "$path" kexts "$(cat /tmp/kernel-build-id/KERNEL-ABI-VERSION)"
+            # The firmware the driver loads, with sof-bin's LICENCE.Intel
+            # (firmware/README.md); the topologies are compiled in.
+            fw=/tmp/fw-$name; mkdir -p "$fw/intel"
+            cp -R nbka/firmware/intel/sof "$fw/intel/"
+            cp nbka/firmware/intel/LICENCE.Intel "$fw/intel/"
+            sh nbka/tools/mkkext.sh "$d" "$path" kexts "$(cat /tmp/kernel-build-id/KERNEL-ABI-VERSION)" "$fw"
+            test -f "kexts/$name.kext/Contents/Resources/firmware/intel/sof/sof-adl.ri"
           done
 
       # Every undefined symbol must be one the kernel exports, or kldload
