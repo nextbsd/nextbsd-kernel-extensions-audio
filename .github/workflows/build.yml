@@ -35,6 +35,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The release this build publishes, and takes the other repositories' builds
+  # from: `continuous` on main, `beta-build` on the beta branch
+  # (nextbsd/nextbsd#796). The file is the same on both branches.
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
+
 jobs:
   # Each top-level directory with a kext.env is one kext, built from its own
   # Makefile against the kernel SDK from nextbsd-kernel's `continuous`
@@ -47,7 +53,7 @@ jobs:
     name: kexts (amd64)
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/nextbsd/nextbsd-toolchain:amd64-latest
+      image: ghcr.io/nextbsd/nextbsd-toolchain:amd64-${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -175,11 +181,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish continuous
+    name: publish
     needs: kexts
     # Never on pull requests: only main pushes, kernel-updated dispatches and
     # manual runs on main refresh `continuous`.
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -217,11 +223,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Stable asset names, so each publish overwrites in place.
-      - name: Publish to continuous release
+      - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous
-          name: Continuous audio kexts build (amd64)
+          tag_name: ${{ env.BUILD_RELEASE }}
+          name: ${{ env.BUILD_RELEASE == 'beta-build' && 'Beta' || 'Continuous' }} audio kexts build (amd64)
           body: |
             Rolling audio kext build, refreshed on every successful `main` build and on manual runs.
 
