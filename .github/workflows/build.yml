@@ -40,6 +40,19 @@ env:
   # from: `continuous` on main, `beta-build` on the beta branch
   # (nextbsd/nextbsd#796). The file is the same on both branches.
   BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
+  # Build every module with CTF (nextbsd/nextbsd-kernel-extensions-graphics#54,
+  # nextbsd/nextbsd#1145). kmod.mk runs ctfconvert/ctfmerge only when MK_CTF
+  # is on, and the CTF option defaults to off, so an out-of-tree module build
+  # gets none. A kernel build turns it on for its own modules (GENERIC's
+  # `makeoptions WITH_CTF=1`, plus DEBUG=-g, passed down as DEBUG_FLAGS);
+  # this passes the same two to each module make. ctfconvert needs DWARF,
+  # hence DEBUG_FLAGS=-g. With DEBUG_FLAGS set, kmod.mk links <mod>.ko.full,
+  # merges the CTF into it, and writes <mod>.ko with the DWARF stripped
+  # (SPLIT_KERNEL_DEBUG) but .SUNW_ctf kept, so the shipped binary grows by
+  # its CTF only. Without the section, every kext load prints "no .SUNW_ctf
+  # section" / "failed to load CTF" under bootverbose and DTrace cannot see
+  # the module's types.
+  KMOD_CTF_FLAGS: WITH_CTF=yes DEBUG_FLAGS=-g
 
 jobs:
   # Each top-level directory with a kext.env is one kext, built from its own
@@ -88,7 +101,7 @@ jobs:
             echo "==> $d"
             (cd /usr/src && ./tools/build/make.py --cross-bindir="${CROSS_BINDIR}" \
               TARGET=amd64 TARGET_ARCH=amd64 \
-              buildenv BUILDENV_SHELL="make -C $d -j$(nproc) SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj")
+              buildenv BUILDENV_SHELL="make -C $d -j$(nproc) ${KMOD_CTF_FLAGS} SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj")
           done
 
       # IntelSOFAudio.kext holds the whole driver: sof(4), the SoundWire bus
